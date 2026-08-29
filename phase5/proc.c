@@ -1,4 +1,4 @@
-// proc.c — 进程管理（fork/exec/wait）极简版
+/* proc.c — 进程管理（fork/exec/wait）极简版 */
 #include "proc.h"
 #include "mm.h"
 #include "pt_regs.h"
@@ -17,7 +17,7 @@ void thread_entry_wrapper(void (*fn)(void));
 extern unsigned long *create_user_pgdir(void);
 extern void map_page(unsigned long *pg_dir, unsigned long vaddr, unsigned long paddr, unsigned long flags);
 
-// 内核页表（供调度切换回内核线程时使用）
+/* 内核页表（供调度切换回内核线程时使用） */
 extern unsigned long pg_l0[512];
 static unsigned long *kernel_pgdir = 0;
 
@@ -33,7 +33,7 @@ void proc_init(void) {
     kernel_pgdir = pg_l0;
 }
 
-// 内核线程（EL1）
+/* 内核线程（EL1） */
 int thread_create(void (*fn)(void)) {
     int id = -1;
     for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == TASK_FREE) { id = i; break; }
@@ -51,7 +51,7 @@ int thread_create(void (*fn)(void)) {
     return t->tid;
 }
 
-// 用户线程（EL0，带独立页表）
+/* 用户线程（EL0，带独立页表） */
 int thread_create_user(void (*fn)(void)) {
     int id = -1;
     for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == TASK_FREE) { id = i; break; }
@@ -60,10 +60,10 @@ int thread_create_user(void (*fn)(void)) {
     unsigned long ustack = alloc_page();
     unsigned long *pgdir = create_user_pgdir();
     if (!kstack || !ustack || !pgdir) return -1;
-    // 映射用户代码与栈到 0x400000 / 0x410000
+/* 映射用户代码与栈到 0x400000 / 0x410000 */
     unsigned long code = alloc_page();
-    unsigned long stack = ustack; // 复用 ustack 页作为用户栈物理页
-    // 把 fn 的代码简单复制到 code 页（教学简化）
+    unsigned long stack = ustack;  /* 复用 ustack 页作为用户栈物理页 */
+/* 把 fn 的代码简单复制到 code 页（教学简化） */
     for (int i = 0; i < 4096; i++) ((volatile char*)code)[i] = ((volatile char*)fn)[i];
     map_page(pgdir, 0x400000, code, (1UL<<6));
     map_page(pgdir, 0x410000, stack, (1UL<<6));
@@ -86,7 +86,7 @@ void thread_entry_wrapper(void (*fn)(void)) { fn(); thread_exit(); }
 
 void thread_exit(void) {
     current->state = TASK_ZOMBIE;
-    // 孤儿收养
+/* 孤儿收养 */
     for (int i = 0; i < MAX_TASKS; i++) if (tasks[i].parent_tid == current->tid) tasks[i].parent_tid = 1;
     schedule();
     while (1) {}
@@ -98,12 +98,16 @@ int sys_fork(struct pt_regs *regs) {
     if (id < 0) return -1;
     unsigned long kstack = alloc_page();
     unsigned long *pgdir = create_user_pgdir();
-    if (!kstack || !pgdir) return -1;
+    if (!kstack || !pgdir) {
+        if (kstack) free_page(kstack);
+        if (pgdir) free_user_pgdir(pgdir);
+        return -1;
+    }
 
-    // 复制用户页（仅两页：0x400000 与 0x410000）
+    /* 复制用户页（教学简化：仅两页 0x400000 代码与 0x410000 栈，基于前一阶段 identity 同理） */
     for (int idx = 0; idx < 2; idx++) {
         unsigned long vaddr = (idx==0)?0x400000:0x410000;
-        // 取父进程对应物理页
+        /* 取父进程对应物理页：当前仅映射低 1G，故 l0i 恒 0，简化取 pg_dir[0] */
         unsigned long *l1 = (unsigned long*)(current->pg_dir[0] & ~0xFFFUL);
         unsigned long *l2 = (unsigned long*)(l1[0] & ~0xFFFUL);
         unsigned long *l3 = (unsigned long*)(l2[(vaddr>>21)&0x1FF] & ~0xFFFUL);
@@ -112,21 +116,23 @@ int sys_fork(struct pt_regs *regs) {
         if (!(pte & 1)) continue;
         unsigned long src_pa = pte & ~0xFFFUL;
         unsigned long dst_pa = alloc_page();
+        if (!dst_pa) continue;
         for (int i = 0; i < 4096; i++) ((volatile char*)dst_pa)[i] = ((volatile char*)src_pa)[i];
         map_page(pgdir, vaddr, dst_pa, (1UL<<6));
     }
 
     struct task_struct *t = &tasks[id];
     t->tid = next_tid++; t->parent_tid = current->tid;
-    t->kstack = kstack; t->pg_dir = pgdir;
+    t->kstack = kstack; t->ustack = 0;  /* 栈页已在 pgdir 的 L3 中，free_user_pgdir 统一回收 */
+    t->pg_dir = pgdir;
     t->state = TASK_RUNNABLE;
-    // 复制 trapframe
+/* 复制 trapframe */
     struct pt_regs *parent_regs = (struct pt_regs *)(current->kstack + 4096 - sizeof(struct pt_regs));
-    // 若当前是内核线程，parent_regs 可能不在 kstack，退化为直接从 regs 参数复制
+/* 若当前是内核线程，parent_regs 可能不在 kstack，退化为直接从 regs 参数复制 */
     if (current->pg_dir) parent_regs = regs;
     struct pt_regs *child_regs = (struct pt_regs *)(kstack + 4096 - sizeof(struct pt_regs));
     for (int i = 0; i < (int)(sizeof(struct pt_regs)/8); i++) ((volatile unsigned long*)child_regs)[i] = ((volatile unsigned long*)parent_regs)[i];
-    child_regs->x[0] = 0; // 子进程返回 0
+    child_regs->x[0] = 0;  /* 子进程返回 0 */
     t->cpu_context.sp = (unsigned long)child_regs;
     t->cpu_context.pc = (unsigned long)ret_from_fork;
     return t->tid;
@@ -136,16 +142,17 @@ int sys_exec(const char *name) {
     (void)name;
     extern unsigned char user2_elf[];
     extern unsigned int user2_elf_len;
-    // 释放旧代码页
+    /* 释放旧代码段所有页（0x400000 所在 2MB 块的 L3 全部） */
     unsigned long *l1 = (unsigned long*)(current->pg_dir[0] & ~0xFFFUL);
     unsigned long *l2 = (unsigned long*)(l1[0] & ~0xFFFUL);
     unsigned long *l3 = (unsigned long*)(l2[(0x400000>>21)&0x1FF] & ~0xFFFUL);
     if (l3) {
-        unsigned long pte = l3[(0x400000>>12)&0x1FF];
-        if (pte & 1) free_page(pte & ~0xFFFUL);
-        l3[(0x400000>>12)&0x1FF] = 0;
+        for (int j = 0; j < 512; j++) if (l3[j] & 1) {
+            free_page(l3[j] & ~0xFFFUL);
+            l3[j] = 0;
+        }
     }
-    // 若是 ELF 则用加载器，否则按扁平二进制直接映射到 0x400000
+/* 若是 ELF 则用加载器，否则按扁平二进制直接映射到 0x400000 */
     if (user2_elf_len && user2_elf[0] == 0x7f) {
         unsigned long entry = 0;
         elf_load(current->pg_dir, user2_elf, &entry);
@@ -202,7 +209,7 @@ void schedule(void) {
     next->state = TASK_RUNNING;
     if (prev->state == TASK_RUNNING) prev->state = TASK_RUNNABLE;
     current = next;
-    // 切换页表
+/* 切换页表 */
     if (next->pg_dir) {
         __asm__ volatile("msr ttbr0_el1, %0; isb" :: "r"(next->pg_dir));
         __asm__ volatile("tlbi vmalle1; dsb sy; isb");

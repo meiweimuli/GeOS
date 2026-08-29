@@ -1,4 +1,4 @@
-// vectors.S — 异常向量表（区分 EL1/EL0，支持 syscall 的 EL0 降权返回）
+/* vectors.S — 异常向量表（区分 EL1/EL0，支持 syscall 的 EL0 降权返回） */
 .section .text
 
 .macro SAVE_EL1
@@ -104,22 +104,22 @@
 .balign 0x800
 .global exception_vectors
 exception_vectors:
-    .balign 0x80; b common_sync_el1  // 0x000
-    .balign 0x80; b common_irq_el1   // 0x080
-    .balign 0x80; b common_sync_el1  // 0x100
-    .balign 0x80; b common_sync_el1  // 0x180
-    .balign 0x80; b common_sync_el1  // 0x200
-    .balign 0x80; b common_irq_el1   // 0x280
-    .balign 0x80; b common_sync_el1  // 0x300
-    .balign 0x80; b common_sync_el1  // 0x380
-    .balign 0x80; b common_sync_el0  // 0x400 EL0 同步（svc）
-    .balign 0x80; b common_irq_el0   // 0x480 EL0 IRQ
-    .balign 0x80; b common_sync_el1  // 0x500
-    .balign 0x80; b common_sync_el1  // 0x580
-    .balign 0x80; b common_sync_el0  // 0x600
-    .balign 0x80; b common_irq_el0   // 0x680
-    .balign 0x80; b common_sync_el1  // 0x700
-    .balign 0x80; b common_sync_el1  // 0x780
+    .balign 0x80; b common_sync_el1  /* 0x000 */
+    .balign 0x80; b common_irq_el1  /* 0x080 */
+    .balign 0x80; b common_sync_el1  /* 0x100 */
+    .balign 0x80; b common_sync_el1  /* 0x180 */
+    .balign 0x80; b common_sync_el1  /* 0x200 */
+    .balign 0x80; b common_irq_el1  /* 0x280 */
+    .balign 0x80; b common_sync_el1  /* 0x300 */
+    .balign 0x80; b common_sync_el1  /* 0x380 */
+    .balign 0x80; b common_sync_el0  /* 0x400 EL0 同步（svc） */
+    .balign 0x80; b common_irq_el0  /* 0x480 EL0 IRQ */
+    .balign 0x80; b common_sync_el1  /* 0x500 */
+    .balign 0x80; b common_sync_el1  /* 0x580 */
+    .balign 0x80; b common_sync_el0  /* 0x600 */
+    .balign 0x80; b common_irq_el0  /* 0x680 */
+    .balign 0x80; b common_sync_el1  /* 0x700 */
+    .balign 0x80; b common_sync_el1  /* 0x780 */
 
 common_sync_el1:
     SAVE_EL1
@@ -148,7 +148,7 @@ common_irq_el0:
     bl   handle_irq
     RESTORE_EL0
 
-// 供 proc.c 首次切入用户线程：sp 已指向 pt_regs，直接恢复并 eret 到 EL0
+/* 供 proc.c 首次切入用户线程：sp 已指向 pt_regs，直接恢复并 eret 到 EL0 */
 .global ret_from_fork
 ret_from_fork:
     RESTORE_EL0

@@ -1,9 +1,9 @@
-// vectors.S — 异常向量表（每入口仅一条 b 指令，满足 128 字节限制）
-// 表后是两个通用处理桩：common_sync（停机）与 common_irq（可返回）
+/* vectors.S — 异常向量表（表内 b 跳转 + 表外通用桩，满足 128 字节限制）
+   每入口先 mov x1,#type 再 b 到桩，桩内 SAVE 后从栈回取 type，保证槽位编号不丢失 */
 
 .section .text
 
-// ---- 通用现场保存 / 恢复（供桩复用） ----
+/* 通用现场保存 / 恢复（供桩复用） */
 .macro SAVE_REGS
     sub  sp, sp, #272
     stp  x0,  x1,  [sp, #0]
@@ -53,39 +53,38 @@
     eret
 .endm
 
-// 2KB 对齐的向量表：每入口仅一条 b 指令，其余用 .balign 填充
+/* 2KB 对齐的向量表：每入口 mov x1,#slot; b 桩 */
 .balign 0x800
 .global exception_vectors
 exception_vectors:
-    .balign 0x80; b common_sync // 0x000 同步 EL1/SP0
-    .balign 0x80; b common_irq  // 0x080 IRQ    EL1/SP0
-    .balign 0x80; b common_sync // 0x100 FIQ
-    .balign 0x80; b common_sync // 0x180 SError
-    .balign 0x80; b common_sync // 0x200 同步 EL1/SP1
-    .balign 0x80; b common_irq  // 0x280 IRQ    EL1/SP1 ← 定时器
-    .balign 0x80; b common_sync // 0x300 FIQ
-    .balign 0x80; b common_sync // 0x380 SError
-    .balign 0x80; b common_sync // 0x400 同步 EL0
-    .balign 0x80; b common_irq  // 0x480 IRQ    EL0
-    .balign 0x80; b common_sync // 0x500 FIQ
-    .balign 0x80; b common_sync // 0x580 SError
-    .balign 0x80; b common_sync // 0x600 同步 EL0 A32
-    .balign 0x80; b common_irq  // 0x680 IRQ
-    .balign 0x80; b common_sync // 0x700 FIQ
-    .balign 0x80; b common_sync // 0x780 SError
+    .balign 0x80; mov x1, #0;  b common_sync /* 0x000 同步 EL1/SP0 */
+    .balign 0x80; mov x1, #1;  b common_irq  /* 0x080 IRQ    EL1/SP0 */
+    .balign 0x80; mov x1, #2;  b common_sync /* 0x100 FIQ */
+    .balign 0x80; mov x1, #3;  b common_sync /* 0x180 SError */
+    .balign 0x80; mov x1, #4;  b common_sync /* 0x200 同步 EL1/SP1 */
+    .balign 0x80; mov x1, #5;  b common_irq  /* 0x280 IRQ    EL1/SP1 —— 定时器走这里 */
+    .balign 0x80; mov x1, #6;  b common_sync /* 0x300 FIQ */
+    .balign 0x80; mov x1, #7;  b common_sync /* 0x380 SError */
+    .balign 0x80; mov x1, #8;  b common_sync /* 0x400 同步 EL0 */
+    .balign 0x80; mov x1, #9;  b common_irq  /* 0x480 IRQ    EL0 */
+    .balign 0x80; mov x1, #10; b common_sync /* 0x500 FIQ */
+    .balign 0x80; mov x1, #11; b common_sync /* 0x580 SError */
+    .balign 0x80; mov x1, #12; b common_sync /* 0x600 同步 EL0 A32 */
+    .balign 0x80; mov x1, #13; b common_irq  /* 0x680 IRQ */
+    .balign 0x80; mov x1, #14; b common_sync /* 0x700 FIQ */
+    .balign 0x80; mov x1, #15; b common_sync /* 0x780 SError */
 
-// ---- 通用桩（位于表外，不受 128 字节限制） ----
+/* 表外通用桩（不受 128 字节限制） */
 common_sync:
     SAVE_REGS
+    ldr  x1, [sp, #8]       /* 恢复入口设置的真实 type（SAVE 已把原 x1 存到 [sp,#8]） */
     mov  x0, sp
-    // x1 保留为 0（type 占位）
-    mov  x1, #0
     bl   handle_exception
-    b    . // 不返回
+    b    . /* 不返回 */
 
 common_irq:
     SAVE_REGS
+    ldr  x1, [sp, #8]
     mov  x0, sp
-    mov  x1, #0
     bl   handle_irq
     RESTORE_REGS

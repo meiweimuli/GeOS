@@ -1,6 +1,6 @@
 #pragma once
 #include "pt_regs.h"
-// proc.h — 进程控制块与调度（支持 fork/exec/wait）
+/* proc.h — 进程控制块与调度（支持 fork/exec/wait） */
 
 struct cpu_context {
     unsigned long x19, x20, x21, x22, x23, x24, x25, x26, x27, x28;
@@ -17,7 +17,7 @@ struct task_struct {
     int exit_code;
     unsigned long kstack;
     unsigned long ustack;
-    unsigned long *pg_dir; // 用户页表（NULL 表示内核线程）
+    unsigned long *pg_dir;  /* 用户页表（NULL 表示内核线程） */
 };
 
 #define TASK_FREE 0

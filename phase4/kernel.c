@@ -15,7 +15,7 @@ void handle_exception(struct pt_regs *regs, int type) {
     unsigned long esr;
     __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
     unsigned long ec = (esr >> 26) & 0x3F;
-    if (ec == 0x15) { // SVC
+    if (ec == 0x15) {  /* SVC */
         extern void handle_syscall(struct pt_regs *r);
         handle_syscall(regs);
         return;
@@ -26,7 +26,7 @@ void handle_exception(struct pt_regs *regs, int type) {
     while (1) {}
 }
 
-// EL0 系统调用封装
+/* EL0 系统调用封装 */
 static long raw_syscall(long n, long a0, long a1, long a2) {
     register long x8 asm("x8") = n;
     register long x0 asm("x0") = a0;
@@ -36,12 +36,12 @@ static long raw_syscall(long n, long a0, long a1, long a2) {
     return x0;
 }
 
-// 两个用户程序（跑在 EL0）
+/* 两个用户程序（跑在 EL0） */
 void user1(void) {
     while (1) {
         long pid = raw_syscall(SYS_GETPID, 0, 0, 0);
         char msg[] = "[U1 pid=1]\n";
-        msg[8] = '0' + (char)pid; // 简易替换个位
+        msg[8] = '0' + (char)pid;  /* 简易替换个位 */
         raw_syscall(SYS_WRITE, 1, (long)msg, 10);
         for (volatile long i = 0; i < 800000; i++);
     }
@@ -76,9 +76,9 @@ void kernel_main(unsigned long dtb_paddr) {
     irq_enable();
     kprintf("syscall via SVC on, scheduler on\n");
 
-    // 主线程变 idle，展示抢占
+/* 主线程变 idle，展示抢占 */
     while (1) {
-        // idle 不做 syscall，仅空转，让用户线程被调度
+/* idle 不做 syscall，仅空转，让用户线程被调度 */
         for (volatile long i = 0; i < 2000000; i++);
     }
 }

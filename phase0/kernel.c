@@ -9,7 +9,7 @@
 #define UART0_DR  (*(volatile unsigned int *)(UART0_BASE + 0x00))  /* 数据寄存器 */
 #define UART0_FR  (*(volatile unsigned int *)(UART0_BASE + 0x18))  /* 标志寄存器 */
 
-/* 发送单个字符（任务 0.6）
+/* 发送单个字符
  * 在真正写入 DR 之前，必须轮询 FR 的 TXFF 位（bit5）：
  *   TXFF=1 表示发送 FIFO 已满，需空转等待；
  *   TXFF=0 表示 FIFO 有空位，可以写入。
@@ -21,7 +21,7 @@ void uart_putchar(char c) {
     UART0_DR = (unsigned int)c;      /* FIFO 有空位，写入字符 */
 }
 
-/* ---------- kprintf：简单格式化输出（任务 0.7） ---------- */
+/* ---------- kprintf：简单格式化输出 ---------- */
 
 /* 把无符号长整数按十进制递归打印 */
 static void print_dec(unsigned long n) {
@@ -92,16 +92,54 @@ struct pt_regs {
     unsigned long pstate;  /* SPSR_EL1（处理器状态），偏移 264 */
 };                         /* 合计 272 = 34*8 字节 */
 
-/* 统一异常处理（任务 0.5）：打印现场信息后永久停机。
- * 这样内核崩溃时能看到"是谁、在哪、为什么"，而不是静默卡死。 */
+/* ESR_EL1.EC 解码：AArch64 正确值（ARM DDI 0487）
+ * 之前错误版本误用了 AArch32 的 EC（例如把 SVC 错写成 0x11），
+ * 此处已更正为 AArch64 规范。 */
+static const char *decode_ec(unsigned long ec) {
+    switch (ec) {
+        case 0x00: return "Unknown";
+        case 0x01: return "WFI/WFE";
+        case 0x07: return "MCR/MRC (CP15)";
+        case 0x0E: return "Illegal execution state";
+        case 0x11: return "SVC (AArch32)";
+        case 0x15: return "SVC (AArch64)";
+        case 0x16: return "HVC (AArch64)";
+        case 0x17: return "SMC (AArch64)";
+        case 0x20: return "Instruction Abort (lower EL)";
+        case 0x21: return "Instruction Abort (same EL)";
+        case 0x24: return "Data Abort (lower EL)";
+        case 0x25: return "Data Abort (same EL)";
+        case 0x2F: return "SError";
+        case 0x30: return "Breakpoint (lower EL)";
+        case 0x31: return "Breakpoint (same EL)";
+        case 0x32: return "Step (lower EL)";
+        case 0x33: return "Step (same EL)";
+        case 0x34: return "Watchpoint (lower EL)";
+        case 0x35: return "Watchpoint (same EL)";
+        case 0x3C: return "BRK";
+        default:   return "Unknown EC";
+    }
+}
+
+/* 统一异常处理：打印完整现场后永久停机 */
 void handle_exception(struct pt_regs *regs, int type) {
+    unsigned long esr, far;
+    __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
+    __asm__ volatile("mrs %0, far_el1" : "=r"(far));
+    unsigned long ec  = (esr >> 26) & 0x3F;
+    unsigned long iss = esr & 0x1FFFFFFUL;
+
     kprintf("\n!!! Kernel Exception !!!\n");
-    kprintf("type = %d\n", type);
+    kprintf("type = %d (vector slot)\n", type);
+    kprintf("ESR  = 0x%x  EC=0x%x (%s) ISS=0x%x\n", esr, ec, decode_ec(ec), iss);
+    kprintf("FAR  = 0x%x\n", far);
     kprintf("PC   = 0x%x\n", regs->pc);
     kprintf("SP   = 0x%x\n", regs->sp);
-    kprintf("x0   = 0x%x\n", regs->x[0]);
-    kprintf("pstate = 0x%x\n", regs->pstate);
-    kprintf("System halted.\n");
+    kprintf("PSTATE = 0x%x\n", regs->pstate);
+    for (int i = 0; i < 31; i++) {
+        kprintf("x%d=0x%x%s", i, regs->x[i], (i % 4 == 3) ? "\n" : " ");
+    }
+    kprintf("\nSystem halted.\n");
     while (1) { /* 永远停在这里，等待人工查看 */ }
 }
 

@@ -1,4 +1,4 @@
-// proc.c — 极简线程与轮转调度（支持 EL0 用户线程）
+/* proc.c — 极简线程与轮转调度（支持 EL0 用户线程） */
 #include "proc.h"
 #include "mm.h"
 #include "pt_regs.h"
@@ -44,7 +44,7 @@ int thread_create(void (*fn)(void)) {
     return t->tid;
 }
 
-// 用户线程：双栈 + 预置 pt_regs 以便 eret 到 EL0
+/* 用户线程：双栈 + 预置 pt_regs 以便 eret 到 EL0 */
 int thread_create_user(void (*fn)(void)) {
     int id = -1;
     for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == 0) { id = i; break; }
@@ -58,13 +58,13 @@ int thread_create_user(void (*fn)(void)) {
     t->ustack = ustack;
     t->state = TASK_RUNNABLE;
 
-    // 在内核栈顶预留 pt_regs，填好 EL0 现场
+/* 在内核栈顶预留 pt_regs，填好 EL0 现场 */
     struct pt_regs *regs = (struct pt_regs *)(kstack + 4096 - sizeof(struct pt_regs));
     for (int i = 0; i < 31; i++) regs->x[i] = 0;
-    regs->sp = ustack + 4096;          // 用户栈顶
-    regs->pc = (unsigned long)fn;      // 用户入口
-    regs->pstate = 0;                  // EL0t, 开中断
-    // cpu_context 指向该 trapframe，pc 指向 ret_from_fork（会 RESTORE+eret）
+    regs->sp = ustack + 4096;  /* 用户栈顶 */
+    regs->pc = (unsigned long)fn;  /* 用户入口 */
+    regs->pstate = 0;  /* EL0t, 开中断 */
+/* cpu_context 指向该 trapframe，pc 指向 ret_from_fork（会 RESTORE+eret） */
     t->cpu_context.sp = (unsigned long)regs;
     t->cpu_context.pc = (unsigned long)ret_from_fork;
     t->cpu_context.x19 = t->cpu_context.x20 = t->cpu_context.x21 = 0;

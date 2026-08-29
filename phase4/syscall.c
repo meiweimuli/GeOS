@@ -1,16 +1,16 @@
-// syscall.c — 系统调用分发（svc #0 → ESR.EC=0x15 → x8 为调用号）
+/* syscall.c — 系统调用分发（svc #0 → ESR.EC=0x15 → x8 为调用号） */
 #include "syscall.h"
 #include "pt_regs.h"
 #include "proc.h"
 #include "uart.h"
 #include "kprintf.h"
 
-// x0-x7 传参，x8 为调用号，返回值放 x0（通过 regs->x[0] 返回 EL0）
+/* x0-x7 传参，x8 为调用号，返回值放 x0（通过 regs->x[0] 返回 EL0） */
 void handle_syscall(struct pt_regs *regs) {
     unsigned long esr;
     __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
     unsigned long ec = (esr >> 26) & 0x3F;
-    if (ec != 0x15) { // 非 svc
+    if (ec != 0x15) {  /* 非 svc */
         kprintf("unknown sync EC=0x%x PC=0x%x\n", (int)ec, regs->pc);
         return;
     }
@@ -39,5 +39,5 @@ void handle_syscall(struct pt_regs *regs) {
             ret = -1;
             break;
     }
-    regs->x[0] = ret; // 返回值
+    regs->x[0] = ret;  /* 返回值 */
 }

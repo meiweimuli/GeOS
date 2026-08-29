@@ -1,4 +1,4 @@
-// mm.c — 物理页分配器 + MMU 页表（教学简洁版）
+/* mm.c — 物理页分配器 + MMU 页表（教学简洁版） */
 #include "mm.h"
 #include "kprintf.h"
 
@@ -106,7 +106,7 @@ void mmu_init(void) {
     kprintf("mmu: enabled (identity map RAM + UART)\n");
 }
 
-// ---- 用户页表（Phase 5） ----
+/* ---- 用户页表（Phase 5） ---- */
 unsigned long *create_user_pgdir(void) {
     unsigned long *l0 = (unsigned long *)alloc_page();
     if (!l0) return 0;
@@ -115,12 +115,12 @@ unsigned long *create_user_pgdir(void) {
     if (!l1) { free_page((unsigned long)l0); return 0; }
     for (int i = 0; i < 512; i++) l1[i] = 0;
     l0[0] = ((unsigned long)l1) | DESC_TABLE;
-    l1[1] = pg_l1[1]; // 共享内核 RAM（2MB 块，EL1 仅）
+    l1[1] = pg_l1[1];  /* 共享内核 RAM（2MB 块，EL1 仅） */
     unsigned long *l2 = (unsigned long *)alloc_page();
     if (!l2) { free_page((unsigned long)l0); free_page((unsigned long)l1); return 0; }
     for (int i = 0; i < 512; i++) l2[i] = 0;
     l1[0] = ((unsigned long)l2) | DESC_TABLE;
-    // 复制设备映射（EL1 仅）
+/* 复制设备映射（EL1 仅） */
     l2[0x08000000 >> 21] = pg_l2_dev[0x08000000 >> 21];
     l2[0x09000000 >> 21] = pg_l2_dev[0x09000000 >> 21];
     return l0;
@@ -132,11 +132,17 @@ void free_user_pgdir(unsigned long *pg_dir) {
     if (l1) {
         unsigned long *l2 = (unsigned long *)(l1[0] & ~0xFFFUL);
         if (l2) {
-            // 释放 L2 下的 L3 表（用户页表）
+            /* 释放 L2 下的 L3 表及其中 4KB 数据页（用户代码/栈） */
             for (int i = 0; i < 512; i++) if (l2[i] & 1) {
-                unsigned long *l3 = (unsigned long *)(l2[i] & ~0xFFFUL);
-                // L3 可能是设备块（2MB）或表；仅释放表（低地址用户区）
-                if ((l2[i] & 3) == 3) free_page((unsigned long)l3);
+                if ((l2[i] & 3) == 3) {
+                    unsigned long *l3 = (unsigned long *)(l2[i] & ~0xFFFUL);
+                    for (int j = 0; j < 512; j++) if (l3[j] & 1) {
+                        unsigned long paddr = l3[j] & ~0xFFFUL;
+                        /* 4KB 页（最低两位 11）才需释放，块描述符不处理 */
+                        if ((l3[j] & 3) == 3) free_page(paddr);
+                    }
+                    free_page((unsigned long)l3);
+                }
             }
             free_page((unsigned long)l2);
         }
@@ -152,16 +158,16 @@ void map_page(unsigned long *pg_dir, unsigned long vaddr, unsigned long paddr, u
     unsigned long *l1 = (unsigned long *)(pg_dir[0] & ~0xFFFUL);
     unsigned long *l2 = (unsigned long *)(l1[l1i] & ~0xFFFUL);
     unsigned long *l3 = (unsigned long *)(l2[l2i] & ~0xFFFUL);
-    if (!(l2[l2i] & 3)) { // 未映射，分配 L3
+    if (!(l2[l2i] & 3)) {  /* 未映射，分配 L3 */
         l3 = (unsigned long *)alloc_page();
         for (int i = 0; i < 512; i++) l3[i] = 0;
         l2[l2i] = ((unsigned long)l3) | DESC_TABLE;
     } else if ((l2[l2i] & 3) == 1) {
-        // 已是 2MB 块（设备），不应再映射 4KB，需先清空（仅用户区会出现）
+/* 已是 2MB 块（设备），不应再映射 4KB，需先清空（仅用户区会出现） */
         return;
     } else {
         l3 = (unsigned long *)(l2[l2i] & ~0xFFFUL);
     }
-    // 4KB 页描述符：AF + SH + AP + AttrIdx + 0x3
+/* 4KB 页描述符：AF + SH + AP + AttrIdx + 0x3 */
     l3[l3i] = (paddr & ~0xFFFUL) | (1UL << 10) | (3UL << 8) | flags | (ATTR_IDX_NORMAL << 2) | 0x3;
 }

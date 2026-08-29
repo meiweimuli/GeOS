@@ -28,7 +28,7 @@ static long raw_syscall(long n, long a0, long a1, long a2) {
     return x0;
 }
 
-// 运行于 EL0 的 Init 进程（栈上即时构造字符串，避免 .rodata）
+/* 运行于 EL0 的 Init 进程（栈上即时构造字符串，避免 .rodata） */
 void init_user(void) {
     char m1[20]; m1[0]='[';m1[1]='I';m1[2]='n';m1[3]='i';m1[4]='t';m1[5]=']';m1[6]=' ';m1[7]='H';m1[8]='e';m1[9]='l';m1[10]='l';m1[11]='o';m1[12]=',';m1[13]=' ';m1[14]='P';m1[15]='I';m1[16]='D';m1[17]=' ';m1[18]='1';m1[19]='\n';
     raw_syscall(SYS_WRITE, 1, (long)m1, 20);
@@ -71,7 +71,7 @@ void kernel_main(unsigned long dtb) {
     kprintf("fork/exec/wait ready\n");
 
     while (1) {
-        // 内核 idle
+/* 内核 idle */
         __asm__ volatile("wfe");
     }
 }

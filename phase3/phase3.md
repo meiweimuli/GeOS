@@ -1,86 +1,105 @@
 # GeOS Phase 3 详解：抢占式多线程
 
 > 本阶段让内核从"能产生心跳"升级为"能并发运行多个线程"。
-> 对应《操作系统》里：线程是调度单元、私有内核栈、上下文切换、时钟中断抢占。
+> 对应《操作系统》里：线程是调度单元、私有内核栈、上下文切换、时钟抢占。
 
 ---
 
-## 0. 文件
+## 0. 与 phase2 的差异
 
-```
-phase3/
-├── proc.h/c   线程控制块与轮转调度
-├── sched.S    cpu_switch_to + thread_start
-├── irq.c      时钟中断中调用 schedule（已修正 EOIR 顺序）
-├── kernel.c   创建 T1/T2，主线程变 IDLE
-└── 其余同 phase2
-```
+| 维度 | phase2 | phase3（本阶段） | 原因 |
+|------|--------|-------------------|------|
+| 新增 `task_struct` | 无 | `proc.h/c` `cpu_context{x19-x28,fp,sp,pc} + task_struct{state,tid,stack}` | 线程控制块 |
+| 上下文切换 | 无 | `sched.S` `cpu_switch_to`（仅 callee-saved） + `thread_start` 跳板 `daifclr` 开中断 | 切换核心 |
+| 调度器 | 无 | `schedule` 轮转，`tick` 驱动，`thread_entry_wrapper→thread_exit` 回收 | 抢占 |
+| EOIR 顺序 | `handle_irq` 单路径 EOIR 在末尾 | 时钟路径 `timer_reload; EOIR; schedule; return`（非时钟仍末尾 EOIR） | `iar` 在旧栈，先确认再切栈 |
 
 ---
 
 ## 1. 线程控制块（`proc.h`）
 
 ```c
-struct cpu_context { x19-x28, fp, sp, pc }; // 仅 callee-saved
+struct cpu_context { x19-x28, fp, sp, pc }; /* 仅 callee-saved，符合 AAPCS64 */
 struct task_struct { cpu_context, state, tid, stack };
 ```
-
-- 按 AAPCS64，`cpu_switch_to` 作为普通 C 函数调用，`x0-x18` 由编译器在调用前已保存，只需存 `x19-x29, sp, lr`。
-- `state`：0 空闲/1 可运行/2 运行中；`stack` 为 `alloc_page()` 分配的 4KB 页。
+`state 0空闲/1可运行/2运行中`，`stack` 为 `alloc_page()` 的 4K 页，`MAX_TASKS 8`。
 
 ---
 
 ## 2. 上下文切换（`sched.S`）
 
 ```asm
-cpu_switch_to: // x0=prev, x1=next
-  mov x2,sp; stp x19,x20,[x0,#0] ... str x30,[x0,#96]
-  ldp x19,x20,[x1,#0] ... ldr x30,[x1,#96]; mov sp,x2; ret
-thread_start: // 新线程首次切入
-  msr daifclr,#2; mov x0,x19; bl thread_entry_wrapper
+cpu_switch_to: /* x0=prev,x1=next */ mov x2,sp; stp x19..x28,fp,sp,lr; ldp ...; mov sp,x2; ret
+thread_start:  msr daifclr,#2; mov x0,x19; bl thread_entry_wrapper /* x19 存线程函数 */
 ```
-
-- `thread_create` 把新线程 `sp` 指向栈顶、`pc` 指向 `thread_start`、`x19` 存函数地址。
-- 首次切入时 `daifclr` 开中断，否则新线程会继承 IRQ 屏蔽位而永远收不到时钟。
+* `thread_create` 设 `sp=栈顶 & ~15, pc=thread_start, x19=fn`。
+* `thread_start` 的 `daifclr` 必须：IRQ 入口时 `DAIF.I=1`，新线程若不显式开中断则永远收不到时钟。
 
 ---
 
 ## 3. 调度（`proc.c`）
 
-- `proc_init` 把当前执行流设为 tid 0，主栈即 Phase1 的 `stack_top`。
-- `schedule` 从 `current` 下一个开始找 `RUNNABLE`，轮转；`prev RUNNING→RUNNABLE, next RUNNABLE→RUNNING, current=next; cpu_switch_to(prev,next)`。
-- `thread_entry_wrapper` 调函数后 `thread_exit` 回收栈页。
+* `proc_init` 把当前流设为 `tid 0 RUNNING`，`sp` 复用 `stack_top`。
+* `schedule` 从 `current` 下一个找 `RUNNABLE` 轮转，`prev RUNNING→RUNNABLE, next→RUNNING, current=next, cpu_switch_to(prev,next)`。
+* `thread_entry_wrapper` 调 `fn` 后 `thread_exit` `free_page(stack)` 并再次 `schedule`。
 
 ---
 
 ## 4. 中断栈复用与 EOIR 顺序（踩坑）
 
-- **坑1 向量表溢出**（Phase2 已修）：每入口 128 字节，完整 SAVE/RESTORE 需 160 字节，改为"表内 b + 表外桩"。
-- **坑2 EOIR 在切换后**：`handle_irq` 中 `iar` 是局部变量，位于旧线程栈；若先 `schedule` 再 `EOIR`，新线程栈读到的是垃圾值，GIC 永远未确认，下次不触发。修正为 `timer_reload; EOIR; schedule; return`。
-- **坑3 新线程 DAIF**：见 §2 `thread_start` 的 `daifclr`。
+* **坑1 向量表溢出**（phase2 已修）：表内 `mov+b` + 表外桩，桩内 `ldr x1,[sp,#8]` 恢复槽位号。
+* **坑2 EOIR 在切换后**：`iar` 是局部变量在旧线程栈；先 `schedule` 再 `EOIR` 时新线程读到垃圾值，GIC 永不确认。修正为时钟路径先 `EOIR` 再 `schedule`。
+* **坑3 新线程 DAIF**：见 `thread_start`。
 
 ---
 
 ## 5. 编译与运行（.bin）
 
-```bash
+### Windows (PowerShell / CMD)
+```powershell
 aarch64-elf-as boot.S -o boot.o
 aarch64-elf-as vectors.S -o vectors.o
 aarch64-elf-as sched.S -o sched.o
-for f in uart kprintf dtb mm heap gic timer irq proc kernel; do
-  aarch64-elf-gcc -c $f.c -o $f.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-done
+aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c proc.c -o proc.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
 aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
 
-预期（100ms 一次抢占，轮转）：
-
+### macOS / Linux
+```bash
+aarch64-elf-as boot.S -o boot.o
+aarch64-elf-as vectors.S -o vectors.o
+aarch64-elf-as sched.S -o sched.o
+aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c proc.c -o proc.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o kernel.o -lgcc
+aarch64-elf-objcopy -O binary kernel.elf kernel.bin
+qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
+
+实际 QEMU 输出（100ms 一次抢占，轮转）：
+```
+Hello GeOS Phase 3!
 threads created
 scheduler on
 [IDLE]...[T1]...[T2]...[IDLE]...[T1]...
 ```
-
-`[IDLE]/[T1]/[T2]` 交替出现，证明私有栈、上下文恢复、时钟抢占均正常。
+`[IDLE]/[T1]/[T2]` 交替，证明私有栈、上下文恢复、时钟抢占与 EOIR 顺序均正常。

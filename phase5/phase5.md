@@ -1,82 +1,120 @@
 # GeOS Phase 5 详解：进程模型（fork / exec / wait）
 
 > 本阶段实现真正的虚拟地址隔离与进程生命周期。
-> 对应《操作系统》里：地址空间、页表复制、ELF 加载、写时复制思想简化版、孤儿收养。
+> 对应《操作系统》里：地址空间、页表复制、ELF 加载、孤儿收养。
 
 ---
 
-## 0. 文件
+## 0. 与 phase4 的差异
 
-```
-phase5/
-├── mm.h/c      新增 create_user_pgdir / map_page / free_user_pgdir
-├── elf.h/c     极简 ELF64 加载器（PT_LOAD）
-├── proc.h/c    进程控制块扩展（pg_dir/parent/exit）+ fork/exec/wait
-├── syscall.h/c 新增 fork/exec/wait 分发
-├── user_elf.h/c 嵌入的扁平用户程序（exec 目标，53 字节）
-├── user_exec.S  生成该程序的源码（mov/write/exit）
-├── kernel.c    Init 进程演示 fork→exec→wait
-└── 其余同 phase4
-```
+| 维度 | phase4 | phase5（本阶段） | 原因 |
+|------|--------|-------------------|------|
+| MMU | 2MB 块 identity EL1 | 保留 2MB 块内核（L1[1] EL1），新增 4KB 页用户空间（L1[0]→L2→L3 EL0，`map_page` 按需建表） | 隔离 |
+| 页表管理 | 无 | `mm.h/c` `create_user_pgdir`（复制高半、私有低半）、`map_page`、`free_user_pgdir`（含 L3 数据页回收） | 每进程地址空间 |
+| ELF 加载 | 无 | `elf.h/c` 极简 ELF64（PT_LOAD，`p_memsz` 清零，扁平回退） | 加载器 |
+| 进程控制 | `kstack/ustack` 双栈 | 扩展 `pg_dir/parent_tid/exit_code` + `fork/exec/wait/exit` + `ret_from_fork` | 生命周期 |
+| 系统调用 | `write/getpid/exit` | 新增 `fork(220)/exec(221)/wait(260)`（号沿用 clone/exec/wait4，教学取名 fork/exec） | 进程原语 |
+| 用户程序 | 无 | `user_exec.S`（`mov x8,64 write; mov x8,93 exit`）→ `user_elf.h/c` 53B 扁平（ELF 回退亦测） | exec 目标 |
+| 调度 | 仅 `ttbr0` 固定 | `schedule` 切 `ttbr0_el1` + `tlbi` | 地址空间切换 |
 
----
-
-## 1. 地址隔离（4KB 页动态建表）
-
-- 内核 RAM（0x40080000）仍用 2MB 块（L1[1]→L2_ram，EL1 仅）保持简洁。
-- 用户空间（0x400000、0x410000）用 4KB 页（L1[0]→L2→L3，EL0 可读写），按需分配 L3。
-- `map_page(pgdir, vaddr, paddr, AP)` 自动建表，`create_user_pgdir` 复制内核高半、为低半新建私有 L2。
-- 切换：`msr ttbr0_el1, next->pg_dir; tlbi vmalle1`。
+> 注：`220/221/260` 为 Linux `clone/execve/wait4` 号，文档以 `fork/exec/wait` 称之属教学简化。
 
 ---
 
-## 2. ELF 加载器（30 行）
+## 1. 地址隔离（4KB 动态建表）
 
-- 检查 `0x7f ELF`，遍历 `e_phoff` 的程序头，`PT_LOAD` 段按 `p_vaddr/p_memsz` 分配页、`map_page` 映射、复制 `p_filesz` 字节。
-- 扁平二进制回退：若非 ELF，直接映射到 `0x400000`。
+* 内核 RAM（`0x40080000`）仍 2MB 块（`L1[1]→L2_ram` EL1）保持简洁。
+* 用户 `0x400000` 代码、`0x410000` 栈 各 4KB 页（`L1[0]→L2→L3` EL0），`map_page` 自动分配 L3，`create_user_pgdir` 私有低半、共享高半。
+* 切换：`msr ttbr0_el1, next->pg_dir; isb; tlbi vmalle1; dsb sy; isb`。
+
+---
+
+## 2. ELF 加载器
+
+* 验 `0x7f ELF`，遍历 `e_phoff` 的 `PT_LOAD`，按 `p_vaddr/p_memsz` 分配页、`map_page(EL0)`、复制 `p_filesz`，余 `filesz→memsz` 保持零（`alloc_page` 已清零）。
+* 扁平回退：非 ELF 直接 `map_page 0x400000`。
 
 ---
 
 ## 3. fork / exec / wait
 
-- **fork**：找空闲槽，`alloc_page` 建 kstack/pg_dir，复制父进程 0x400000/0x410000 两页内容，复制 `pt_regs` 并置 `x0=0`，`pc=ret_from_fork`。
-- **exec**：释放旧 0x400000 页，`elf_load` 新程序到当前 pg_dir，重置 `regs->pc=entry, regs->sp=0x410000+4096`，`tlbi` 后 `eret` 即运行新程序。
-- **exit/wait**：`exit` 置 `ZOMBIE` 并收养孤儿到 PID 1；`wait` 轮询收割 `ZOMBIE` 子进程，回收 kstack/pg_dir。
+* **fork**：寻 `FREE` 槽，`kstack+pgdir`，复制父两页（`0x400000/0x410000`）内容，复制 `pt_regs` 置 `x0=0`，`pc=ret_from_fork`，`ustack` 由页表统一回收。
+* **exec**：遍历 `0x400000` 所在 L3 全释旧页，`elf_load` 或扁平映射，重置 `regs->pc=entry, regs->sp=0x410000+4096`，`tlbi` 后 `eret`。
+* **exit/wait**：`exit` 置 `ZOMBIE` 并收养孤儿到 PID 1；`wait` 轮询收割 `ZOMBIE`，`free_user_pgdir`（含数据页）+ `kstack`，返回 tid。
 
 ---
 
 ## 4. 编译与运行（.bin）
 
-```bash
-# 生成 exec 目标（已含在 user_elf.h，仅需一次）
+### Windows (PowerShell / CMD)
+```powershell
 aarch64-elf-as user_exec.S -o user_exec.o
 aarch64-elf-ld -Ttext 0x400000 user_exec.o -o user_exec.elf
 aarch64-elf-objcopy -O binary user_exec.elf user_exec.bin
-python3 -c "import pathlib; d=pathlib.Path('user_exec.bin').read_bytes(); open('user_elf.h','w').write(f'extern unsigned char user2_elf[];\\nextern unsigned int user2_elf_len;\\n'); open('user_elf.c','w').write(f'unsigned char user2_elf[] = {{{ \", \".join(hex(b) for b in d) }}};\\nunsigned int user2_elf_len = {len(d)};\\n')"
-
-# 构建内核
-aarch64-elf-as boot.S -o boot.o; aarch64-elf-as vectors.S -o vectors.o; aarch64-elf-as sched.S -o sched.o
-for f in uart kprintf dtb mm heap gic timer irq proc syscall elf user_elf kernel; do
-  aarch64-elf-gcc -c $f.c -o $f.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-done
+python -c "import pathlib; d=pathlib.Path('user_exec.bin').read_bytes(); open('user_elf.h','w').write('extern unsigned char user2_elf[];\nextern unsigned int user2_elf_len;\n'); open('user_elf.c','w').write('unsigned char user2_elf[] = {'+','.join(hex(b) for b in d)+'};\nunsigned int user2_elf_len = '+str(len(d))+';\n')"
+aarch64-elf-as boot.S -o boot.o
+aarch64-elf-as vectors.S -o vectors.o
+aarch64-elf-as sched.S -o sched.o
+aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c proc.c -o proc.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c syscall.c -o syscall.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c elf.c -o elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c user_elf.c -o user_elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
 aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o syscall.o elf.o user_elf.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
 
-预期：
+### macOS / Linux
+```bash
+aarch64-elf-as user_exec.S -o user_exec.o
+aarch64-elf-ld -Ttext 0x400000 user_exec.o -o user_exec.elf
+aarch64-elf-objcopy -O binary user_exec.elf user_exec.bin
+python3 -c "import pathlib; d=pathlib.Path('user_exec.bin').read_bytes(); open('user_elf.h','w').write('extern unsigned char user2_elf[];\nextern unsigned int user2_elf_len;\n'); open('user_elf.c','w').write('unsigned char user2_elf[] = {'+','.join(hex(b) for b in d)+'};\nunsigned int user2_elf_len = '+str(len(d))+';\n')"
+aarch64-elf-as boot.S -o boot.o
+aarch64-elf-as vectors.S -o vectors.o
+aarch64-elf-as sched.S -o sched.o
+aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c proc.c -o proc.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c syscall.c -o syscall.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c elf.c -o elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c user_elf.c -o user_elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o syscall.o elf.o user_elf.o kernel.o -lgcc
+aarch64-elf-objcopy -O binary kernel.elf kernel.bin
+qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
+```
 
+实际 QEMU 输出（非占位）：
 ```
 Hello GeOS Phase 5!
+mm: RAM [0x40000000 - 0x48000000] size=128 MB
+mm: kernel_end=0x4029a000 free_pages=32102
+mmu: enabled (identity map RAM + UART)
+heap: ready
 init user created
 fork/exec/wait ready
 [Init] Hello, PID 1
 [Child] before exec
 Hello from exec!
 [Init] reaped child
-[Init] Active ...
+[Init] Active
+[Init] Active
+...
 ```
-
-`fork` 后子进程返回 0、`exec` 后地址空间被替换、`wait` 回收并打印 `Active` 心跳，证明页表复制、夺舍与生命周期均正常。
-
-> 清理：本阶段已移除 MMU 排错的 `pg0/mai/tcr` 中间打印，仅保留 `mmu: enabled`，保持输出简洁。
+`[Init]/[Child]` 验证 fork 复制，`Hello from exec!` 验证夺舍，`reaped` 验证 wait 回收与页表释放。

@@ -16,9 +16,11 @@ SECTIONS
     .data   : { *(.data) }
 
     .bss : {
-        . = ALIGN(8);
+        . = ALIGN(16);          /* ARM64 SP 需 16 字节对齐 */
         __bss_start = .;
-        *(.bss COMMON)
+        *(COMMON)
+        *(.bss)
+        *(.bss.*)
         __bss_end = .;
     }
 }
