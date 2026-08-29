@@ -14,7 +14,7 @@
 | 新增 DTB | 无 | `dtb.h/c` 解析 `/memory/reg` + `dtb_relocate` 2MB 安全区 | 动态发现 RAM |
 | 页分配器 | 无 | `mm.h/c` 空闲链表 4KB 页 | `struct page` 简化版 |
 | MMU | 无 | `mmu_init` 2MB 块 identity 映射（`MAIR/TCR/TTBR/SCTLR`） | 虚拟内存 |
-| 堆 | 无 | `heap.h/c` `kmalloc/kfree`（分裂/合并） | 任意大小分配 |
+| 堆 | 无 | `heap.h/c` `kmalloc/kfree`（分裂/合并），`add_page` 失败返回 NULL 而非无限递归 | 任意大小分配 |
 
 ---
 

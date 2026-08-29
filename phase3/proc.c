@@ -2,12 +2,17 @@
 #include "proc.h"
 #include "mm.h"
 #include "kprintf.h"
+#include "irq.h"
 
 #define MAX_TASKS 8
 
 static struct task_struct tasks[MAX_TASKS];
 struct task_struct *current = 0;
 static int next_tid = 1;
+
+/* 待回收的退出栈页：thread_exit 切走前记录，由切到的下一位在切换完成后回收，
+   避免"仍在运行该栈时 free 当前栈"的 use-after-free */
+static unsigned long zombie_stack = 0;
 
 extern void thread_start(void);
 void thread_entry_wrapper(void (*fn)(void));
@@ -52,9 +57,19 @@ void thread_entry_wrapper(void (*fn)(void)) {
     thread_exit();
 }
 
+/* 回收上一线程退出时遗留的栈页（在切到的新线程上下文调用，旧栈已无人使用） */
+void reap_zombie_stack(void) {
+    if (zombie_stack) {
+        free_page(zombie_stack);
+        zombie_stack = 0;
+    }
+}
+
 void thread_exit(void) {
+    /* 记录待回收栈，随即切走；新线程切换完成后 reap_zombie_stack 会回收 */
     current->state = 0;
-    free_page(current->stack);
+    zombie_stack = current->stack;
+    irq_disable();              /* 防止切换中被 IRQ 重入 schedule */
     schedule();
     while (1) {}
 }
@@ -74,8 +89,12 @@ void schedule(void) {
     if (prev->state == TASK_RUNNING) prev->state = TASK_RUNNABLE;
     current = nxt;
     cpu_switch_to(prev, nxt);
+    /* 切到新线程后在此返回；回收上一个退出线程的栈（旧栈已无人使用） */
+    reap_zombie_stack();
 }
 
 void thread_yield(void) {
+    irq_disable();
     schedule();
+    irq_enable();
 }

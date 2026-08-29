@@ -30,3 +30,6 @@ extern struct task_struct *current;
 /* 汇编 */
 void cpu_switch_to(struct task_struct *prev, struct task_struct *next);
 void thread_start(void);
+
+/* 由 sched.S 调用：回收上一个退出线程的栈 */
+void reap_zombie_stack(void);

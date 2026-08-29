@@ -3,12 +3,29 @@
 #include "mm.h"
 #include "pt_regs.h"
 #include "kprintf.h"
+#include "irq.h"
 
 #define MAX_TASKS 8
 
 static struct task_struct tasks[MAX_TASKS];
 struct task_struct *current = 0;
 static int next_tid = 1;
+
+/* 待回收的退出栈页链表：thread_exit 切走前记录，由下一位获得 CPU 者在切换完成后回收 */
+static unsigned long zombie_stacks = 0;
+
+static void zombie_push(unsigned long p) {
+    *(unsigned long *)p = zombie_stacks;
+    zombie_stacks = p;
+}
+
+void reap_zombie_stack(void) {
+    while (zombie_stacks) {
+        unsigned long s = zombie_stacks;
+        zombie_stacks = *(unsigned long *)s;
+        free_page(s);
+    }
+}
 
 extern void thread_start(void);
 extern void ret_from_fork(void);
@@ -51,7 +68,11 @@ int thread_create_user(void (*fn)(void)) {
     if (id < 0) return -1;
     unsigned long kstack = alloc_page();
     unsigned long ustack = alloc_page();
-    if (!kstack || !ustack) return -1;
+    if (!kstack || !ustack) {
+        if (kstack) free_page(kstack);
+        if (ustack) free_page(ustack);
+        return -1;
+    }
     struct task_struct *t = &tasks[id];
     t->tid = next_tid++;
     t->kstack = kstack;
@@ -77,9 +98,11 @@ int thread_create_user(void (*fn)(void)) {
 void thread_entry_wrapper(void (*fn)(void)) { fn(); thread_exit(); }
 
 void thread_exit(void) {
+    /* 记录待回收栈后立即切走，避免在运行中的栈上 free 自己（UAF） */
     current->state = 0;
-    if (current->kstack) free_page(current->kstack);
-    if (current->ustack) free_page(current->ustack);
+    if (current->kstack) zombie_push(current->kstack);
+    if (current->ustack) zombie_push(current->ustack);
+    irq_disable();              /* 防止切换中被 IRQ 重入 schedule */
     schedule();
     while (1) {}
 }
@@ -98,6 +121,12 @@ void schedule(void) {
     if (prev->state == TASK_RUNNING) prev->state = TASK_RUNNABLE;
     current = nxt;
     cpu_switch_to(prev, nxt);
+    /* 切到新线程后在此返回；回收上一个退出线程的栈 */
+    reap_zombie_stack();
 }
 
-void thread_yield(void) { schedule(); }
+void thread_yield(void) {
+    irq_disable();
+    schedule();
+    irq_enable();
+}

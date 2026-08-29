@@ -16,6 +16,7 @@
 | 定时器 | 无 | `timer.h/c` ARM Generic Timer 虚拟定时器 CNTV PPI 27 | 心跳 |
 | CPU 开关 | 无 | `irq.h/c` `msr daifclr/set #2` + `pt_regs.h` 共享 | 使能 IRQ |
 | FAR 诊断 | 无 | `handle_exception` 打印 `FAR_EL1` | 数据中止定位 |
+| heap OOM 修复 | `add_page` 失败仍递归 | `add_page` 返回成功标志，`kmalloc` 失败返回 NULL | 物理页耗尽不爆栈 |
 
 ---
 

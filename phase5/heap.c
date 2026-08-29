@@ -13,15 +13,16 @@ struct block {
 
 static struct block *head = 0;
 
-/* 向页分配器申请一页并切成一个大空闲块 */
-static void add_page(void) {
+/* 向页分配器申请一页并切成一个大空闲块；成功返回 1，失败返回 0 */
+static int add_page(void) {
     unsigned long p = alloc_page();
-    if (!p) { kprintf("heap: out of pages!\n"); return; }
+    if (!p) { kprintf("heap: out of pages!\n"); return 0; }
     struct block *b = (struct block *)p;
     b->size = 4096;
     b->free = 1;
     b->next = head;
     head = b;
+    return 1;
 }
 
 void heap_init(void) {
@@ -52,8 +53,8 @@ void *kmalloc(unsigned long size) {
         }
         cur = cur->next;
     }
-/* 没有合适块，再申请一页重试 */
-    add_page();
+/* 没有合适块，再申请一页；若失败（物理页耗尽）则返回 NULL，避免无限递归 */
+    if (add_page() == 0) return 0;
     return kmalloc(size);
 }
 

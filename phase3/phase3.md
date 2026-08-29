@@ -13,6 +13,9 @@
 | 上下文切换 | 无 | `sched.S` `cpu_switch_to`（仅 callee-saved） + `thread_start` 跳板 `daifclr` 开中断 | 切换核心 |
 | 调度器 | 无 | `schedule` 轮转，`tick` 驱动，`thread_entry_wrapper→thread_exit` 回收 | 抢占 |
 | EOIR 顺序 | `handle_irq` 单路径 EOIR 在末尾 | 时钟路径 `timer_reload; EOIR; schedule; return`（非时钟仍末尾 EOIR） | `iar` 在旧栈，先确认再切栈 |
+| 栈回收 UAF 修复 | 无（无线程退出） | `thread_exit` 把栈记入 `zombie_stack`，切走后由新线程 `reap_zombie_stack` 回收，不在运行中的栈上 free | 避免 use-after-free |
+| 调度重入保护 | 无 | `thread_exit`/`thread_yield` 用 `irq_disable`/`irq_enable` 包裹 `schedule` | 防 IRQ 重入损坏轮转 |
+| heap OOM | `kmalloc` 失败无限递归 | `add_page` 返回是否成功，失败即返回 NULL | 物理页耗尽不爆栈 |
 
 ---
 

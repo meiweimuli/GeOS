@@ -16,6 +16,9 @@
 | 系统调用 | `write/getpid/exit` | 新增 `fork(220)/exec(221)/wait(260)`（号沿用 clone/exec/wait4，教学取名 fork/exec） | 进程原语 |
 | 用户程序 | 无 | `user_exec.S`（`mov x8,64 write; mov x8,93 exit`）→ `user_elf.h/c` 53B 扁平（ELF 回退亦测） | exec 目标 |
 | 调度 | 仅 `ttbr0` 固定 | `schedule` 切 `ttbr0_el1` + `tlbi` | 地址空间切换 |
+| exec 栈保留修复 | 无 | `sys_exec` 仅释放旧代码页 `0x400000`，保留/重映射用户栈 `0x410000` | 新程序压栈不 fault |
+| 分配失败回滚 | 无 | `thread_create_user`/`sys_fork` 任一 `alloc_page` 失败即回滚已分配页 | 防泄漏 |
+| 调度重入保护 | `schedule` 无关中断 | 继承 phase4：`thread_exit` 用 `irq_disable` 包裹 | 防 IRQ 重入 |
 
 > 注：`220/221/260` 为 Linux `clone/execve/wait4` 号，文档以 `fork/exec/wait` 称之属教学简化。
 

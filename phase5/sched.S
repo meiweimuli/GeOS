@@ -29,6 +29,7 @@ cpu_switch_to:
 /* 新线程首次切入时，x19 存线程函数地址 */
 /* 此时仍处于 IRQ 屏蔽状态（DAIF.I=1），需手动开中断 */
 thread_start:
+    bl   reap_zombie_stack       /* 回收上一个退出线程的栈 */
     msr  daifclr, #2
     mov  x0, x19
     bl   thread_entry_wrapper

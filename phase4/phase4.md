@@ -13,6 +13,9 @@
 | 异常 vs 中断 | `handle_exception` 直接 halt | `handle_exception` 识别 `EC=0x15` 走 `handle_syscall`，其余 halt | 区分 SVC |
 | 系统调用 | 无 | `syscall.h/c` `write(64)/getpid(172)/exit(93)`，`x8=nr` `x0-2` 参数 `x0` 返回 | EL0→EL1 ABI |
 | 进程 | `task_struct{stack}` 单栈 | `task_struct{kstack,ustack}` 双栈 + `thread_create_user`（本阶段备而未用）`ret_from_fork` | 为 EL0 准备 |
+| 栈回收 UAF 修复 | `thread_exit` 释放运行中的栈 | 继承 phase3：`zombie_stacks` 队列 + `reap_zombie_stack` 由下一位切换者回收（kstack+ustack） | 避免 use-after-free |
+| 调度重入保护 | `schedule` 无关中断 | `thread_exit`/`thread_yield` 用 `irq_disable`/`irq_enable` 包裹 | 防 IRQ 重入 |
+| 分配失败回滚 | 无 | `thread_create_user` 双栈任一失败即释放已分配页 | 防泄漏 |
 
 ---
 

@@ -5,6 +5,7 @@
 #include "kprintf.h"
 #include "elf.h"
 #include "user_elf.h"
+#include "irq.h"
 
 #define MAX_TASKS 8
 static struct task_struct tasks[MAX_TASKS];
@@ -16,6 +17,22 @@ extern void ret_from_fork(void);
 void thread_entry_wrapper(void (*fn)(void));
 extern unsigned long *create_user_pgdir(void);
 extern void map_page(unsigned long *pg_dir, unsigned long vaddr, unsigned long paddr, unsigned long flags);
+
+/* 待回收的退出栈页链表：thread_exit 切走前记录，由下一位获得 CPU 者在切换完成后回收 */
+static unsigned long zombie_stacks = 0;
+
+static void zombie_push(unsigned long p) {
+    *(unsigned long *)p = zombie_stacks;
+    zombie_stacks = p;
+}
+
+void reap_zombie_stack(void) {
+    while (zombie_stacks) {
+        unsigned long s = zombie_stacks;
+        zombie_stacks = *(unsigned long *)s;
+        free_page(s);
+    }
+}
 
 /* 内核页表（供调度切换回内核线程时使用） */
 extern unsigned long pg_l0[512];
@@ -59,9 +76,20 @@ int thread_create_user(void (*fn)(void)) {
     unsigned long kstack = alloc_page();
     unsigned long ustack = alloc_page();
     unsigned long *pgdir = create_user_pgdir();
-    if (!kstack || !ustack || !pgdir) return -1;
+    if (!kstack || !ustack || !pgdir) {
+        if (kstack) free_page(kstack);
+        if (ustack) free_page(ustack);
+        if (pgdir) free_user_pgdir(pgdir);
+        return -1;
+    }
 /* 映射用户代码与栈到 0x400000 / 0x410000 */
     unsigned long code = alloc_page();
+    if (!code) {
+        free_page(kstack);
+        free_page(ustack);
+        free_user_pgdir(pgdir);
+        return -1;
+    }
     unsigned long stack = ustack;  /* 复用 ustack 页作为用户栈物理页 */
 /* 把 fn 的代码简单复制到 code 页（教学简化） */
     for (int i = 0; i < 4096; i++) ((volatile char*)code)[i] = ((volatile char*)fn)[i];
@@ -86,8 +114,10 @@ void thread_entry_wrapper(void (*fn)(void)) { fn(); thread_exit(); }
 
 void thread_exit(void) {
     current->state = TASK_ZOMBIE;
-/* 孤儿收养 */
+    /* 孤儿收养 */
     for (int i = 0; i < MAX_TASKS; i++) if (tasks[i].parent_tid == current->tid) tasks[i].parent_tid = 1;
+    /* kstack/页表由 sys_wait 收割，此处仅切走（不会 free 正在运行的栈） */
+    irq_disable();
     schedule();
     while (1) {}
 }
@@ -116,7 +146,18 @@ int sys_fork(struct pt_regs *regs) {
         if (!(pte & 1)) continue;
         unsigned long src_pa = pte & ~0xFFFUL;
         unsigned long dst_pa = alloc_page();
-        if (!dst_pa) continue;
+        if (!dst_pa) {
+            /* 回滚已复制页，避免泄漏 */
+            for (int j = 0; j < idx; j++) {
+                unsigned long v = (j==0)?0x400000:0x410000;
+                unsigned long *j3 = (unsigned long*)(((unsigned long*)(l2[(v>>21)&0x1FF] & ~0xFFFUL)));
+                unsigned long jte = j3 ? j3[(v>>12)&0x1FF] : 0;
+                if (jte & 1) { free_page(jte & ~0xFFFUL); }
+            }
+            free_page(kstack);
+            free_user_pgdir(pgdir);
+            return -1;
+        }
         for (int i = 0; i < 4096; i++) ((volatile char*)dst_pa)[i] = ((volatile char*)src_pa)[i];
         map_page(pgdir, vaddr, dst_pa, (1UL<<6));
     }
@@ -142,25 +183,28 @@ int sys_exec(const char *name) {
     (void)name;
     extern unsigned char user2_elf[];
     extern unsigned int user2_elf_len;
-    /* 释放旧代码段所有页（0x400000 所在 2MB 块的 L3 全部） */
     unsigned long *l1 = (unsigned long*)(current->pg_dir[0] & ~0xFFFUL);
     unsigned long *l2 = (unsigned long*)(l1[0] & ~0xFFFUL);
     unsigned long *l3 = (unsigned long*)(l2[(0x400000>>21)&0x1FF] & ~0xFFFUL);
     if (l3) {
-        for (int j = 0; j < 512; j++) if (l3[j] & 1) {
-            free_page(l3[j] & ~0xFFFUL);
-            l3[j] = 0;
+        /* 释放旧代码页（0x400000），保留 0x410000 用户栈页映射 */
+        unsigned long pte = l3[(0x400000>>12)&0x1FF];
+        if (pte & 1) { free_page(pte & ~0xFFFUL); l3[(0x400000>>12)&0x1FF] = 0; }
+        /* 若栈页也被清了（如首次加载），重映射栈物理页到 0x410000 */
+        if (!(l3[(0x410000>>12)&0x1FF] & 1) && current->ustack) {
+            map_page(current->pg_dir, 0x410000, current->ustack, (1UL<<6));
         }
     }
 /* 若是 ELF 则用加载器，否则按扁平二进制直接映射到 0x400000 */
     if (user2_elf_len && user2_elf[0] == 0x7f) {
         unsigned long entry = 0;
-        elf_load(current->pg_dir, user2_elf, &entry);
+        if (elf_load(current->pg_dir, user2_elf, &entry) != 0) return -1;
         struct pt_regs *regs = (struct pt_regs *)(current->kstack + 4096 - sizeof(struct pt_regs));
         regs->pc = entry;
         regs->sp = 0x410000 + 4096;
     } else {
         unsigned long paddr = alloc_page();
+        if (!paddr) return -1;
         for (unsigned int i = 0; i < user2_elf_len && i < 4096; i++) ((volatile unsigned char *)paddr)[i] = user2_elf[i];
         map_page(current->pg_dir, 0x400000, paddr, (1UL<<6));
         struct pt_regs *regs = (struct pt_regs *)(current->kstack + 4096 - sizeof(struct pt_regs));
