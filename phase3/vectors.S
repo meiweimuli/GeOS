@@ -1,12 +1,14 @@
-/* vectors.S — 异常向量表（表内 b 跳转 + 表外通用桩，满足 128 字节限制）
+    /* vectors.S — 异常向量表（表内 b 跳转 + 表外通用桩，满足 128 字节限制）
    每入口先 mov x1,#type 再 b 到桩，桩内 SAVE 后从栈回取 type，保证槽位编号不丢失 */
 
 .section .text
 
-/* 通用现场保存 / 恢复（供桩复用） */
+    /* 通用现场保存 / 恢复（供桩复用）。
+   布局：x[0..30]@0..248 + sp@248 + pc(ELR)@256 + pstate(SPSR)@264 = 272B，
+   与 kernel.c 的 struct pt_regs 严格对应 */
 .macro SAVE_REGS
-    sub  sp, sp, #272
-    stp  x0,  x1,  [sp, #0]
+    sub  sp, sp, #272              /* 预留 272 字节（34*8）现场区 */
+    stp  x0,  x1,  [sp, #0]        /* 保存 x0-x30，每对一条 stp */
     stp  x2,  x3,  [sp, #16]
     stp  x4,  x5,  [sp, #32]
     stp  x6,  x7,  [sp, #48]
@@ -21,16 +23,17 @@
     stp  x24, x25, [sp, #192]
     stp  x26, x27, [sp, #208]
     stp  x28, x29, [sp, #224]
-    str  x30,      [sp, #240]
-    add  x1, sp, #272
-    str  x1, [sp, #248]
-    mrs  x1, ELR_EL1
-    mrs  x2, SPSR_EL1
-    stp  x1, x2, [sp, #256]
+    str  x30,      [sp, #240]      /* x30(LR) 单独存 @240 */
+    add  x1, sp, #272              /* 进入异常前的 SP = 当前 sp + 272 */
+    str  x1, [sp, #248]            /* 存 @248 */
+    mrs  x1, ELR_EL1               /* 返回地址（异常处 PC） */
+    mrs  x2, SPSR_EL1              /* 处理器状态（含 DAIF/EL） */
+    stp  x1, x2, [sp, #256]        /* pc@p256, pstate@p264 */
 .endm
 
+    /* 恢复现场：SAVE 的逆过程，从栈读回寄存器后 eret */
 .macro RESTORE_REGS
-    ldp  x0,  x1,  [sp, #0]
+    ldp  x0,  x1,  [sp, #0]        /* 逆序读回 x0-x30 */
     ldp  x2,  x3,  [sp, #16]
     ldp  x4,  x5,  [sp, #32]
     ldp  x6,  x7,  [sp, #48]
@@ -46,14 +49,14 @@
     ldp  x26, x27, [sp, #208]
     ldp  x28, x29, [sp, #224]
     ldr  x30,      [sp, #240]
-    ldp  x1,  x2,  [sp, #256]
+    ldp  x1,  x2,  [sp, #256]      /* 恢复 ELR(PC) 与 SPSR */
     msr  ELR_EL1, x1
     msr  SPSR_EL1, x2
-    add  sp, sp, #272
-    eret
+    add  sp, sp, #272              /* 回收现场区 */
+    eret                            /* 跳回被中断处，按 SPSR 切换 EL */
 .endm
 
-/* 2KB 对齐的向量表：每入口 mov x1,#slot; b 桩 */
+    /* 2KB 对齐的向量表：每入口 mov x1,#slot; b 桩 */
 .balign 0x800
 .global exception_vectors
 exception_vectors:
@@ -74,7 +77,7 @@ exception_vectors:
     .balign 0x80; mov x1, #14; b common_sync /* 0x700 FIQ */
     .balign 0x80; mov x1, #15; b common_sync /* 0x780 SError */
 
-/* 表外通用桩（不受 128 字节限制） */
+    /* 表外通用桩（不受 128 字节限制） */
 common_sync:
     SAVE_REGS
     ldr  x1, [sp, #8]       /* 恢复入口设置的真实 type（SAVE 已把原 x1 存到 [sp,#8]） */

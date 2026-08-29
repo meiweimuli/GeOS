@@ -15,7 +15,6 @@
 | EOIR 顺序 | `handle_irq` 单路径 EOIR 在末尾 | 时钟路径 `timer_reload; EOIR; schedule; return`（非时钟仍末尾 EOIR） | `iar` 在旧栈，先确认再切栈 |
 | 栈回收 UAF 修复 | 无（无线程退出） | `thread_exit` 把栈记入 `zombie_stack`，切走后由新线程 `reap_zombie_stack` 回收，不在运行中的栈上 free | 避免 use-after-free |
 | 调度重入保护 | 无 | `thread_exit`/`thread_yield` 用 `irq_disable`/`irq_enable` 包裹 `schedule` | 防 IRQ 重入损坏轮转 |
-| heap OOM | `kmalloc` 失败无限递归 | `add_page` 返回是否成功，失败即返回 NULL | 物理页耗尽不爆栈 |
 
 ---
 
@@ -32,19 +31,51 @@ struct task_struct { cpu_context, state, tid, stack };
 ## 2. 上下文切换（`sched.S`）
 
 ```asm
-cpu_switch_to: /* x0=prev,x1=next */ mov x2,sp; stp x19..x28,fp,sp,lr; ldp ...; mov sp,x2; ret
-thread_start:  msr daifclr,#2; mov x0,x19; bl thread_entry_wrapper /* x19 存线程函数 */
+/* void cpu_switch_to(prev, next)：x0=prev, x1=next
+   只保存 callee-saved（x19-x29, sp, lr），x0-x18 由调用约定负责。
+   偏移与 struct cpu_context 一一对应：
+   x19@0 x20@8 x21@16 x22@24 x23@32 x24@40 x25@48 x26@56 x27@64 x28@72
+   fp@80 sp@88 pc@96                                            */
+cpu_switch_to:
+    mov  x2, sp                   /* stp 不能直接存 sp，借 x2 暂存 */
+    stp  x19, x20, [x0, #0]       /* 存 prev 的 x19,x20 → @0,@8 */
+    stp  x21, x22, [x0, #16]      /* ... 每组 16 字节递进 ... */
+    stp  x23, x24, [x0, #32]
+    stp  x25, x26, [x0, #48]
+    stp  x27, x28, [x0, #64]
+    stp  x29, x2,  [x0, #80]      /* fp + sp → @80,@88 */
+    str  x30,      [x0, #96]      /* LR(返回地址) → @96(pc) */
+    ldp  x19, x20, [x1, #0]       /* 恢复 next 的寄存器 */
+    ... ldp x21..x28 ... 
+    ldp  x29, x2,  [x1, #80]      /* next.fp → x29, next.sp → x2 */
+    ldr  x30,      [x1, #96]      /* next.pc → x30（跳转目标） */
+    mov  sp, x2                   /* 切内核栈到 next */
+    ret                           /* 跳到 next 上次停下的地址 */
+
+thread_start:                     /* 新线程首次切入从这里开始 */
+    bl   reap_zombie_stack        /* 回收上一个退出线程的栈页 */
+    msr  daifclr, #2             /* 清 DAIF.I：开中断 */
+    mov  x0, x19                 /* 线程函数地址 → x0 */
+    bl   thread_entry_wrapper     /* 进入 C 包装 */
 ```
 * `thread_create` 设 `sp=栈顶 & ~15, pc=thread_start, x19=fn`。
+* `thread_start` 首行 `bl reap_zombie_stack`：新线程首次切入时回收上一个退出线程的栈页（详见 §3）。
 * `thread_start` 的 `daifclr` 必须：IRQ 入口时 `DAIF.I=1`，新线程若不显式开中断则永远收不到时钟。
 
 ---
 
-## 3. 调度（`proc.c`）
+## 3. 调度与线程退出（`proc.c`）
 
 * `proc_init` 把当前流设为 `tid 0 RUNNING`，`sp` 复用 `stack_top`。
-* `schedule` 从 `current` 下一个找 `RUNNABLE` 轮转，`prev RUNNING→RUNNABLE, next→RUNNING, current=next, cpu_switch_to(prev,next)`。
-* `thread_entry_wrapper` 调 `fn` 后 `thread_exit` `free_page(stack)` 并再次 `schedule`。
+* `schedule` 从 `current` 下一个找 `RUNNABLE` 轮转，`prev RUNNING→RUNNABLE, next→RUNNING, current=next, cpu_switch_to(prev,next)`；切换完成返回后调用 `reap_zombie_stack` 回收上一退出线程的栈。
+* `thread_exit`（修复 use-after-free）：**不再在运行中的栈上 `free_page`**。流程：
+  1. `current->state = 0`（不再可调度）；
+  2. 把 `current->stack` 记入全局 `zombie_stack`；
+  3. `irq_disable()` 后 `schedule()` 切走（旧栈已无人使用）；
+  4. 由切到的下一位线程在 `schedule` 返回点或 `thread_start` 调 `reap_zombie_stack()` 真正 `free_page`。
+  这样避免"仍在运行该栈时释放它"，一旦此时定时器 IRQ 压栈会写进已释放/已重新分配页。
+* `thread_yield` 用 `irq_disable()/irq_enable()` 包裹 `schedule`，防止普通上下文调度被 IRQ 重入而损坏轮转状态（IRQ 路径的 `schedule` 因异常入口自动屏蔽 I 位，无需包裹）。
+* `thread_entry_wrapper` 调 `fn` 后进入 `thread_exit`。
 
 ---
 

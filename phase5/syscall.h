@@ -1,5 +1,5 @@
 #pragma once
-/* syscall.h — 系统调用号与分发 */
+    /* syscall.h — 系统调用号与分发 */
 
 #define SYS_WRITE  64
 #define SYS_GETPID 172

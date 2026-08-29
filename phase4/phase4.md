@@ -13,9 +13,8 @@
 | 异常 vs 中断 | `handle_exception` 直接 halt | `handle_exception` 识别 `EC=0x15` 走 `handle_syscall`，其余 halt | 区分 SVC |
 | 系统调用 | 无 | `syscall.h/c` `write(64)/getpid(172)/exit(93)`，`x8=nr` `x0-2` 参数 `x0` 返回 | EL0→EL1 ABI |
 | 进程 | `task_struct{stack}` 单栈 | `task_struct{kstack,ustack}` 双栈 + `thread_create_user`（本阶段备而未用）`ret_from_fork` | 为 EL0 准备 |
-| 栈回收 UAF 修复 | `thread_exit` 释放运行中的栈 | 继承 phase3：`zombie_stacks` 队列 + `reap_zombie_stack` 由下一位切换者回收（kstack+ustack） | 避免 use-after-free |
-| 调度重入保护 | `schedule` 无关中断 | `thread_exit`/`thread_yield` 用 `irq_disable`/`irq_enable` 包裹 | 防 IRQ 重入 |
-| 分配失败回滚 | 无 | `thread_create_user` 双栈任一失败即释放已分配页 | 防泄漏 |
+| 栈回收扩展 | phase3 单栈 `zombie_stack` | 继承 UAF 修复并扩为 `zombie_stacks` 队列，`reap_zombie_stack` 回收 kstack+ustack | 用户线程双栈同样安全 |
+| 分配失败回滚 | `thread_create` 失败返回 -1 | `thread_create_user` 双栈任一失败即释放已分配页 | 防泄漏 |
 
 ---
 
@@ -33,6 +32,27 @@
 
 原 `common_sync` 为 `bl handle_exception; b .`，现 `common_sync_el1` 为 `SAVE_EL1; bl handle_exception; RESTORE_EL1`，对 SVC 返回，对其他异常 `while(1)`；新增 `EL0` 入口 `0x400 sync_el0 → SAVE_EL0; bl handle_syscall; RESTORE_EL0`。
 
+**双栈现场保存（关键差异）**：异常发生时若在 EL1，`sp` 用的是 `SP_EL1`（内核栈），现场直接压在当前栈上；若在 EL0，用户 `sp` 存在独立的 **`sp_el0`**，CPU 会自动切到 `SP_EL1`：
+
+```asm
+/* SAVE_EL0（EL0 陷入）与 SAVE_EL1 几乎相同，唯一区别在 SP 的保存 */
+SAVE_EL0:
+    sub  sp, sp, #272            /* 在内核栈(SP_EL1)上预留现场区 */
+    ... stp x0-x30 ...
+    mrs  x1, sp_el0             /* 用户栈指针在 sp_el0，单独读 */
+    str  x1, [sp, #248]         /* 存进 pt_regs.sp */
+    ... ELR/SPSR 同 EL1 ...
+
+/* RESTORE_EL0（返回 EL0）比 RESTORE_EL1 多两步：写回 sp_el0 再 eret */
+RESTORE_EL0:
+    ... ldp x0-x30, ELR, SPSR ...
+    ldr  x1, [sp, #248]
+    msr  sp_el0, x1             /* 恢复用户栈指针，用户栈不丢 */
+    add  sp, sp, #272
+    eret                         /* 按 SPSR.M=0(EL0t) 回到 EL0 */
+```
+这样 EL0 程序陷入内核再返回后，其用户栈指针完好无损。`ret_from_fork` 复用 `RESTORE_EL0`：首次切入用户线程时 `sp` 已指向预置的 `pt_regs`，恢复即 `eret` 进 EL0。
+
 ---
 
 ## 3. 系统调用分发
@@ -48,6 +68,10 @@ void handle_syscall(pt_regs *r){
 }
 ```
 用户侧 `register x8 asm("x8")` + `svc #0`。
+
+### 3.1 线程退出栈回收（UAF 修复）
+
+`thread_exit` 不再在运行中的栈上 `free_page`。它把 `kstack`（及用户线程的 `ustack`）压入全局 `zombie_stacks` 队列后 `irq_disable()` 并 `schedule()` 切走；切到的下一位线程在 `schedule` 返回点或 `thread_start` 首行调用 `reap_zombie_stack()` 统一回收。`thread_create_user` 若双栈任一分配失败，会释放已分配页再返回 -1。
 
 ---
 

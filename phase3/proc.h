@@ -1,5 +1,5 @@
 #pragma once
-/* proc.h — 线程控制块与调度 */
+    /* proc.h — 线程控制块与调度 */
 
 struct cpu_context {
     unsigned long x19, x20, x21, x22, x23, x24, x25, x26, x27, x28;
@@ -24,12 +24,12 @@ void schedule(void);
 void thread_yield(void);
 void thread_exit(void);
 
-/* 供 irq 调用 */
+    /* 供 irq 调用 */
 extern struct task_struct *current;
 
-/* 汇编 */
+    /* 汇编 */
 void cpu_switch_to(struct task_struct *prev, struct task_struct *next);
 void thread_start(void);
 
-/* 由 sched.S 调用：回收上一个退出线程的栈 */
+    /* 由 sched.S 调用：回收上一个退出线程的栈 */
 void reap_zombie_stack(void);

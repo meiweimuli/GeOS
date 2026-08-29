@@ -1,4 +1,4 @@
-/* vectors.S — ARM64 异常向量表 + 通用异常入口
+    /* vectors.S — ARM64 异常向量表 + 通用异常入口
    ARM64 规定：发生异常时，CPU 根据"异常来自哪个 EL / 用哪个栈指针"
    自动跳到向量表里对应的入口。整张表 16 个入口，每个 0x80(128) 字节，
    表基址必须 2KB 对齐（写入 VBAR_EL1）。
@@ -10,7 +10,7 @@
 
 .section .text
 
-/* 通用异常入口宏：
+    /* 通用异常入口宏：
    在栈上构造一个 struct pt_regs（与 kernel.c 里的结构一一对应），
    然后调用 C 函数 handle_exception(regs, type)。
    参数 type：异常类别编号（见下方 0..15）。 */
@@ -54,7 +54,7 @@
     b    .
 .endm
 
-/* 表基址 2KB 对齐（VBAR_EL1 要求 bits[10:0] = 0） */
+    /* 表基址 2KB 对齐（VBAR_EL1 要求 bits[10:0] = 0） */
 .balign 0x800
 .global exception_vectors
 exception_vectors:

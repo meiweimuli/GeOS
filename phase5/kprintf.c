@@ -1,16 +1,16 @@
-/* kprintf.c — 极简格式化打印（支持 %d %u %x %p %s %c %%） */
-/* 教学要点：可变参数（va_list）与格式串解析，Linux 的 printk 也是这个思路 */
+    /* kprintf.c — 极简格式化打印（支持 %d %u %x %p %s %c %%） */
+    /* 教学要点：可变参数（va_list）与格式串解析，Linux 的 printk 也是这个思路 */
 
 #include <stdarg.h>
 #include "uart.h"
 
-/* 递归打印十进制 */
+    /* 递归打印十进制 */
 static void print_dec(unsigned long n) {
     if (n >= 10) print_dec(n / 10);
     uart_putchar((char)('0' + (n % 10)));
 }
 
-/* 打印十六进制（不带 0x 前缀） */
+    /* 打印十六进制（不带 0x 前缀） */
 static void print_hex(unsigned long n) {
     const char *d = "0123456789abcdef";
     char buf[16];

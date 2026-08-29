@@ -1,4 +1,4 @@
-/* mm.c — 物理页分配器 + MMU 页表（教学简洁版） */
+    /* mm.c — 物理页分配器 + MMU 页表（教学简洁版） */
 #include "mm.h"
 #include "kprintf.h"
 
@@ -48,14 +48,15 @@ void mm_dump(void) {
     kprintf("mm: total=%d free=%d used=%d\n", (int)total_pages, (int)free_pages, (int)(total_pages - free_pages));
 }
 
+    /* 页表描述符类型位：低 2 位 01=块、10/11=指向下一级表 */
 #define DESC_TABLE 0x3UL
 #define DESC_BLOCK 0x1UL
-#define ATTR_AF    (1UL << 10)
-#define ATTR_SH_INNER (3UL << 8)
-#define ATTR_AP_RW_EL1 (0UL << 6)
-#define ATTR_AP_RW_EL0 (1UL << 6)
-#define ATTR_IDX_NORMAL 0UL
-#define ATTR_IDX_DEVICE 1UL
+#define ATTR_AF    (1UL << 10)    /* bit10 Accessed：访问过置 1 */
+#define ATTR_SH_INNER (3UL << 8)  /* bit8-9 Shareable：Inner Shareable */
+#define ATTR_AP_RW_EL1 (0UL << 6) /* bit6-7 AP=00：仅 EL1 可读写 */
+#define ATTR_AP_RW_EL0 (1UL << 6) /* AP=01：EL1/EL0 都可读写（用户页） */
+#define ATTR_IDX_NORMAL 0UL       /* MAIR 索引 0：Normal 内存 */
+#define ATTR_IDX_DEVICE 1UL       /* MAIR 索引 1：Device nGnRnE */
 
 __attribute__((aligned(4096))) unsigned long pg_l0[512];
 __attribute__((aligned(4096))) static unsigned long pg_l1[512];
@@ -63,28 +64,37 @@ __attribute__((aligned(4096))) static unsigned long pg_l2_ram[512];
 __attribute__((aligned(4096))) static unsigned long pg_l2_dev[512];
 
 void mmu_init(void) {
+    /* 1) 清空页表（-mgeneral-regs-only 防 NEON 向量化） */
     for (int i = 0; i < 512; i++) pg_l0[i] = 0, pg_l1[i] = 0, pg_l2_ram[i] = 0, pg_l2_dev[i] = 0;
 
+    /* 2) 表链：L0[0]→L1；L1[0]→L2_dev（0-1G 设备区）；
+       L1[1]→L2_ram（1-2G 内核 RAM，0x40000000-0x7fffffff） */
     pg_l0[0] = ((unsigned long)pg_l1) | DESC_TABLE;
     pg_l1[0] = ((unsigned long)pg_l2_dev) | DESC_TABLE;
     pg_l1[1] = ((unsigned long)pg_l2_ram) | DESC_TABLE;
 
-    unsigned long dev_block = (0x09000000UL & ~((2UL<<20)-1));
-    int dev_idx = dev_block >> 21;
+    /* 3) L2_dev：仅映射 UART 0x09000000 所在 2MB 块（0x09000000>>21=72） */
+    unsigned long dev_block = (0x09000000UL & ~((2UL<<20)-1));  /* 对齐到 2MB */
+    int dev_idx = dev_block >> 21;  /* 2MB 块索引 */
     pg_l2_dev[dev_idx] = dev_block | ATTR_AF | ATTR_SH_INNER | ATTR_AP_RW_EL1
                        | (ATTR_IDX_DEVICE << 2) | DESC_BLOCK;
+    /* 顺带映射 GIC 0x08000000（phase2 起中断需要），同属 Device 区 */
     unsigned long gic_block = 0x08000000UL;
     pg_l2_dev[gic_block >> 21] = gic_block | ATTR_AF | ATTR_SH_INNER | ATTR_AP_RW_EL1
                                | (ATTR_IDX_DEVICE << 2) | DESC_BLOCK;
 
+    /* 4) L2_ram：identity 映射 0x40000000 起 64 个 2MB 块（128MB）为 Normal 内存 */
     for (int i = 0; i < 64; i++) {
         unsigned long paddr = 0x40000000UL + (i * (2UL << 20));
         pg_l2_ram[i] = paddr | ATTR_AF | ATTR_SH_INNER | ATTR_AP_RW_EL1
                      | (ATTR_IDX_NORMAL << 2) | DESC_BLOCK;
     }
 
+    /* 5) MAIR：Attr0=0xFF(Normal WBWA)，Attr1=0x04(Device nGnRnE) */
     __asm__ volatile("msr mair_el1, %0" :: "r"(0x00000000000004FFUL));
 
+    /* 6) TCR：4KB 粒度；T0SZ/T1SZ=16（虚拟地址 48 位）；TG0/TG1=4KB；
+       SH0/SH1=Inner；IRGN/ORGN=WB；IPS=40bit 物理地址 */
     unsigned long tcr = (16UL << 0) | (16UL << 16)
                       | (0UL << 14) | (2UL << 30)
                       | (3UL << 12) | (3UL << 28)
@@ -93,11 +103,15 @@ void mmu_init(void) {
                       | (2UL << 32);
     __asm__ volatile("msr tcr_el1, %0" :: "r"(tcr));
 
+    /* 7) TTBR0（低半/用户）与 TTBR1（高半/内核）都指向同一张 identity 页表；
+       本阶段只用一个地址空间，phase5 起 TTBR0 才被各进程私有页表切换 */
     __asm__ volatile("msr ttbr0_el1, %0" :: "r"(pg_l0));
     __asm__ volatile("msr ttbr1_el1, %0" :: "r"(pg_l0));
     __asm__ volatile("isb");
+    /* 8) 刷新 TLB 与缓存，确保新页表生效 */
     __asm__ volatile("tlbi vmalle1; dsb sy; isb");
 
+    /* 9) 开 MMU：SCTLR.M=1(bit0 使能), C=1(bit2 D-Cache), I=1(bit12 I-Cache) */
     unsigned long sctlr;
     __asm__ volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
     sctlr |= (1UL << 0) | (1UL << 2) | (1UL << 12);
@@ -106,7 +120,7 @@ void mmu_init(void) {
     kprintf("mmu: enabled (identity map RAM + UART)\n");
 }
 
-/* ---- 用户页表（Phase 5） ---- */
+    /* ---- 用户页表（Phase 5） ---- */
 unsigned long *create_user_pgdir(void) {
     unsigned long *l0 = (unsigned long *)alloc_page();
     if (!l0) return 0;
@@ -120,7 +134,7 @@ unsigned long *create_user_pgdir(void) {
     if (!l2) { free_page((unsigned long)l0); free_page((unsigned long)l1); return 0; }
     for (int i = 0; i < 512; i++) l2[i] = 0;
     l1[0] = ((unsigned long)l2) | DESC_TABLE;
-/* 复制设备映射（EL1 仅） */
+    /* 复制设备映射（EL1 仅） */
     l2[0x08000000 >> 21] = pg_l2_dev[0x08000000 >> 21];
     l2[0x09000000 >> 21] = pg_l2_dev[0x09000000 >> 21];
     return l0;
@@ -163,11 +177,11 @@ void map_page(unsigned long *pg_dir, unsigned long vaddr, unsigned long paddr, u
         for (int i = 0; i < 512; i++) l3[i] = 0;
         l2[l2i] = ((unsigned long)l3) | DESC_TABLE;
     } else if ((l2[l2i] & 3) == 1) {
-/* 已是 2MB 块（设备），不应再映射 4KB，需先清空（仅用户区会出现） */
+        /* 已是 2MB 块描述符（设备映射），无法叠加 4KB 页，放弃本次映射（教学简化） */
         return;
     } else {
         l3 = (unsigned long *)(l2[l2i] & ~0xFFFUL);
     }
-/* 4KB 页描述符：AF + SH + AP + AttrIdx + 0x3 */
+    /* 4KB 页描述符：AF + SH + AP + AttrIdx + 0x3 */
     l3[l3i] = (paddr & ~0xFFFUL) | (1UL << 10) | (3UL << 8) | flags | (ATTR_IDX_NORMAL << 2) | 0x3;
 }

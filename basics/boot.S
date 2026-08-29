@@ -12,7 +12,7 @@ hang:
     b       hang
 
 core_zero:
-    /* 把栈指针设为 _start 的地址（0x40000000） */
+    /* 把栈指针设为 _start 的地址（linker.ld 链接基址 0x40080000） */
     ldr     x1, =_start
     mov     sp, x1
 

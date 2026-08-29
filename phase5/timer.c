@@ -1,4 +1,4 @@
-/* timer.c — ARM Generic Timer（EL1 虚拟定时器，PPI 27）
+    /* timer.c — ARM Generic Timer（EL1 虚拟定时器，PPI 27）
    教学要点：定时器是"心跳"，每隔固定时间产生一次 IRQ，驱动调度器 */
 
 #include "timer.h"

@@ -47,16 +47,15 @@
 - [x] 5.3 实现 `exec`（丢弃旧映像、加载新程序），讲解"夺舍"语义；验证：调用 exec 后进程运行新程序。
 - [x] 5.4 实现 `wait`/`exit` 与孤儿收养（init 进程回收），讲解 PID 1 孤儿院角色；验证：父退出后子被 init 收养并可回收。
 - [x] 5.5 为 Phase 5 全部代码撰写逐行中文讲解；验证：讲解随代码提交。
+## 6. 移交说明
 
-## 6. 设备与文件系统
-
-- [ ] 6.1 实现 framebuffer 文本渲染（像素级画字形），讲解 ARM 无 VGA 文本模式；验证：屏幕上出现可读文字。
-- [ ] 6.2 实现最小 initramfs/FS 以加载用户程序，讲解内核如何取得 ELF 字节；验证：能从 FS 读取并加载程序。
-- [ ] 6.3 为 Phase 6 全部代码撰写逐行中文讲解；验证：讲解随代码提交。
-
-## 7. 健壮性
-
-- [ ] 7.1 实现基础信号（默认动作 + 用户注册 handler + 信号屏蔽字），讲解 chat 里的信号处理；验证：信号能送达并执行 handler。
-- [ ] 7.2 实现写时复制（COW）fork，讲解页表只读映射 + 缺页复制；验证：父子写共享页互不干扰且产生私有副本。
-- [ ] 7.3 唤醒 parked 的次要核心并让调度器跨核运行（SMP），讲解 chat 里多核并行；验证：线程可运行在多个核心上。
-- [ ] 7.4 为 Phase 7 全部代码撰写逐行中文讲解；验证：讲解随代码提交。
+> Phase 6（framebuffer/initramfs）与 Phase 7（信号/COW/SMP）已从本 change 移除，
+> 重新规划为以"跑真程序"为北向标的独立 per-phase changes：
+> - `geos-p6-userland`（用户态地基：缺页→杀进程、ABI 初始栈、FPU、brk、copy_from_user、sys_call_table）
+> - `geos-p7-minlibc`（最小 C 库：crt0/printf/malloc/string/syscall 桩）
+> - `geos-p8-initramfs-vfs`（initramfs + 极简 VFS：open/read/write/close/execve(path)）
+> - `geos-p9-signals`（信号：kill/signal/sigaction/sigreturn/屏蔽字/默认动作）
+> - `geos-p10-cow`（COW fork + 页引用计数 + demand paging）
+> - `geos-p11-smp`（自旋锁→唤醒核→per-cpu rq→SGI→负载均衡）
+> - 原 framebuffer 降为 P12 可选（`geos-p12-optional`）。
+> 详见这些 change 的 proposal 与 tasks。

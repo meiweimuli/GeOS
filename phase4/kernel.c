@@ -1,4 +1,4 @@
-/* kernel.c — GeOS Phase 4：EL0 用户态 + svc 系统调用 */
+    /* kernel.c — GeOS Phase 4：EL0 用户态 + svc 系统调用 */
 #include "uart.h"
 #include "kprintf.h"
 #include "dtb.h"
@@ -26,7 +26,7 @@ void handle_exception(struct pt_regs *regs, int type) {
     while (1) {}
 }
 
-/* EL0 系统调用封装 */
+    /* EL0 系统调用封装 */
 static long raw_syscall(long n, long a0, long a1, long a2) {
     register long x8 asm("x8") = n;
     register long x0 asm("x0") = a0;
@@ -36,7 +36,8 @@ static long raw_syscall(long n, long a0, long a1, long a2) {
     return x0;
 }
 
-/* 两个用户程序（跑在 EL0） */
+    /* 两个"用户"程序：本阶段用 EL1 内核线程（thread_create）演示 SVC 机制，
+   RAM 保持 EL1 映射，故实际跑在 EL1；真正的 EL0 隔离留待 phase5 */
 void user1(void) {
     while (1) {
         long pid = raw_syscall(SYS_GETPID, 0, 0, 0);
@@ -76,9 +77,9 @@ void kernel_main(unsigned long dtb_paddr) {
     irq_enable();
     kprintf("syscall via SVC on, scheduler on\n");
 
-/* 主线程变 idle，展示抢占 */
+    /* 主线程变 idle，展示抢占 */
     while (1) {
-/* idle 不做 syscall，仅空转，让用户线程被调度 */
+        /* idle 不做 syscall，仅空转，让用户线程被调度 */
         for (volatile long i = 0; i < 2000000; i++);
     }
 }

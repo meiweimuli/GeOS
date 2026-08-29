@@ -1,4 +1,4 @@
-/* kernel.c — GeOS Phase 1 主程序
+    /* kernel.c — GeOS Phase 1 主程序
  * 演示：DTB 解析 → 物理页分配器 → 开 MMU → 内核堆 */
 
 #include "uart.h"
@@ -7,7 +7,7 @@
 #include "mm.h"
 #include "heap.h"
 
-/* 异常现场（与 vectors.S 对应） */
+    /* 异常现场（与 vectors.S 对应） */
 struct pt_regs {
     unsigned long x[31];
     unsigned long sp;
@@ -15,7 +15,7 @@ struct pt_regs {
     unsigned long pstate;
 };
 
-/* ESR_EC 解码（AArch64 正确值） */
+    /* ESR_EC 解码（AArch64 正确值） */
 static const char *decode_ec(unsigned long ec) {
     switch (ec) {
         case 0x00: return "Unknown";

@@ -1,4 +1,4 @@
-/* kernel.c — GeOS Phase 3 主程序：抢占式多线程 */
+    /* kernel.c — GeOS Phase 3 主程序：抢占式多线程 */
 #include "uart.h"
 #include "kprintf.h"
 #include "dtb.h"

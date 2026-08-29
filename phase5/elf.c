@@ -1,4 +1,4 @@
-/* elf.c — 极简 ELF64 加载器（教学版，仅处理 PT_LOAD） */
+    /* elf.c — 极简 ELF64 加载器（教学版，仅处理 PT_LOAD） */
 #include "elf.h"
 #include "mm.h"
 #include "kprintf.h"
@@ -37,7 +37,7 @@ struct phdr {
 int elf_load(unsigned long *pg_dir, const unsigned char *elf_data, unsigned long *entry) {
     struct elfhdr *eh = (struct elfhdr *)elf_data;
     if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' || eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F') {
-/* 非 ELF，按扁平二进制处理：直接映射到 0x400000 */
+        /* 非 ELF，按扁平二进制处理：直接映射到 0x400000 */
         extern unsigned int user2_elf_len;
         unsigned long paddr = alloc_page();
         if (!paddr) return -1;
@@ -54,12 +54,12 @@ int elf_load(unsigned long *pg_dir, const unsigned char *elf_data, unsigned long
         unsigned long memsz = ph[i].p_memsz;
         unsigned long filesz = ph[i].p_filesz;
         unsigned long offset = ph[i].p_offset;
-/* 按页分配并映射 */
+        /* 按页分配并映射 */
         for (unsigned long off = 0; off < memsz; off += 4096) {
             unsigned long paddr = alloc_page();
             if (!paddr) return -1;
             map_page(pg_dir, vaddr + off, paddr, (1UL<<6));  /* EL0 RW */
-/* 复制文件内容 */
+            /* 复制文件内容 */
             unsigned long copy_off = off;
             unsigned long copy_len = 4096;
             if (copy_off < filesz) {

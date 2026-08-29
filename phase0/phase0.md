@@ -95,7 +95,51 @@ bl   kernel_main
 ## 4. `kernel.c`
 
 ### 4.1 串口与 kprintf
-轮询 `FR(bit5=TXFF)` 再写 `DR`，`kprintf` 支持 `va_list` 与 `%d/%u/%x/%p/%s/%c`。
+
+**串口**：`UART0_DR`(偏移 0) 写字符、`UART0_FR`(偏移 0x18) 读状态。发送前必须等 `FR` 的 `bit5=TXFF`（发送 FIFO 满）为 0：
+
+```c
+while (UART0_FR & (1u << 5)) { }   /* 忙等：FIFO 满则空转 */
+UART0_DR = (unsigned int)c;        /* FIFO 有空位才写 */
+```
+这是 MMIO 的"读状态 → 等条件 → 写数据"范式。
+
+**kprintf（可变参数）**：用 `<stdarg.h>` 的 `va_list` 遍历不定长参数。AArch64 下前 8 个参数通过 x0-x7 寄存器传入（AAPCS64），`va_arg` 逐个取出：
+
+```c
+void kprintf(const char *fmt, ...) {
+    va_list ap;  va_start(ap, fmt);      /* ap 指向第一个可变参数 */
+    for (; *fmt; fmt++) {
+        if (*fmt != '%') { uart_putchar(*fmt); continue; }  /* 普通字符直发 */
+        fmt++;                            /* 跳过 '%' */
+        switch (*fmt) {
+            case 'd': {                   /* 有符号十进制 */
+                long v = (long)va_arg(ap, int);   /* 按 int 取，转 long 处理负号 */
+                if (v < 0) { uart_putchar('-'); v = -v; }
+                print_dec((unsigned long)v);
+                break;
+            }
+            case 'u':                     /* 无符号十进制 */
+                print_dec((unsigned long)va_arg(ap, unsigned int));
+                break;
+            case 'x': case 'p':           /* 十六进制 / 指针 */
+                print_hex((unsigned long)va_arg(ap, unsigned long));
+                break;
+            case 's': {                   /* 字符串 */
+                const char *s = va_arg(ap, const char *);
+                while (*s) uart_putchar(*s++);
+                break;
+            }
+            case 'c': uart_putchar((char)va_arg(ap, int)); break;  /* 字符 */
+            case '%': uart_putchar('%'); break;                     /* 转义 */
+        }
+    }
+    va_end(ap);
+}
+```
+
+- `print_dec` 递归打印十进制（`n>=10` 先打高位）；`print_hex` 把 `n` 从低位写进 `buf`，再倒序打出。
+- `%d/%u` 取 `int`、`%x/%p` 取 `unsigned long`、`%s/%c` 取指针/整数——`va_arg` 的类型必须与实际传参一致，否则取值错位（AArch64 寄存器传参高 32 位未定义）。
 
 ### 4.2 `decode_ec`（本阶段勘误）
 之前误用 AArch32 的 EC（例如把 `SVC` 写成 `0x11`），现已按 ARM DDI 0487 更正为 AArch64：
@@ -104,7 +148,10 @@ bl   kernel_main
 ### 4.3 完整 `handle_exception`
 ```c
 void handle_exception(struct pt_regs *regs, int type) {
-    mrs esr_el1, far_el1; ec=(esr>>26)&0x3F;
+    unsigned long esr, far;
+    mrs esr_el1;               /* 读异常状态寄存器 */
+    mrs far_el1;               /* 读故障地址寄存器 */
+    ec = (esr >> 26) & 0x3F;
     kprintf("type=%d ESR=0x%x EC=0x%x(%s) FAR=0x%x PC=0x%x SP=0x%x PSTATE=0x%x\n", ...);
     for (i 0..30) kprintf("x%d=0x%x ");
     kprintf("System halted.\n"); while(1){}

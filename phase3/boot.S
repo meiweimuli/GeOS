@@ -1,4 +1,4 @@
-/* boot.S — 内核最早执行的汇编入口（运行在 EL2 或 EL1）
+    /* boot.S — 内核最早执行的汇编入口（运行在 EL2 或 EL1）
    职责：多核 parking、必要时从 EL2 降到 EL1、清 BSS、设置内核栈、
          安装异常向量表（VBAR_EL1）、跳入 C 主函数。 */
 
@@ -32,10 +32,12 @@ drop_to_el1:
        1) 设置 HCR_EL2.RW=1（EL1 为 AArch64）并关闭虚拟化陷阱 */
     mov  x1, #(1 << 31)       /* bit31 RW=1: EL1 AArch64 */
     msr  HCR_EL2, x1
-    /* 1b) 允许 EL1 访问计数器（否则 EL1 读 CNTV 会 trap 到 EL2） */
-    mov  x1, #0x3
+    /* 1b) CNTHCTL_EL2 放开 EL1 对虚拟定时器/计数器的访问：
+       bit3=EL1VCTEN（CNTVCT_EL0）、bit4=EL1VCEN（CNTV_CTL/CNTV_TVAL）
+       否则 EL1 的 mrs/msr cntv_* 会 trap 到 EL2 */
+    mov  x1, #0x18
     msr  cnthctl_el2, x1
-    msr  cntvoff_el2, xzr
+    msr  cntvoff_el2, xzr        /* 虚拟偏移清零：CNTVCT=CNTPCT 无偏移 */
     /* 2) ELR_EL2 = 降权后要继续执行的地址（el1_setup） */
     adr  x1, el1_setup
     msr  ELR_EL2, x1

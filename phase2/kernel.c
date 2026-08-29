@@ -1,4 +1,4 @@
-/* kernel.c — GeOS Phase 2 主程序
+    /* kernel.c — GeOS Phase 2 主程序
  * 演示：DTB → 页分配器 → MMU → 堆 → GIC + 定时器中断 */
 
 #include "uart.h"
@@ -11,7 +11,7 @@
 #include "irq.h"
 #include "pt_regs.h"
 
-/* ESR_EC 解码（AArch64 正确值） */
+    /* ESR_EC 解码（AArch64 正确值） */
 static const char *decode_ec(unsigned long ec) {
     switch (ec) {
         case 0x00: return "Unknown";

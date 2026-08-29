@@ -1,11 +1,11 @@
-/* dtb.c — 设备树（Flattened Device Tree）最小解析
+    /* dtb.c — 设备树（Flattened Device Tree）最小解析
    教学要点：ARM 没有"固定内存布局"，内存多大、设备在哪，
    都写在这棵由 QEMU/固件传进来的"设备树"里。内核启动时要自己解析。 */
 
 #include "dtb.h"
 #include "kprintf.h"
 
-/* FDT 头部（大端存储） */
+    /* FDT 头部（大端存储） */
 struct fdt_header {
     unsigned int magic;              /* 0xd00dfeed */
     unsigned int totalsize;
@@ -19,12 +19,12 @@ struct fdt_header {
     unsigned int size_dt_struct;
 };
 
-/* 2MB 静态缓冲：用于在页分配器清零前把 DTB 搬到安全区
+    /* 2MB 静态缓冲：用于在页分配器清零前把 DTB 搬到安全区
    若 DTB 留在原地（例如 0x44000000），后续 alloc_page 会把该页当空闲页清零覆盖 */
 #define DTB_MAX_SIZE (2 << 20)
 static char dtb_copy[DTB_MAX_SIZE] __attribute__((aligned(8)));
 
-/* 大端转主机字节序（ARM64 小端，但 FDT 规定大端） */
+    /* 大端转主机字节序（ARM64 小端，但 FDT 规定大端） */
 static unsigned int be32(unsigned int x) {
     return __builtin_bswap32(x);
 }
@@ -32,7 +32,7 @@ static unsigned long be64_from_two(unsigned int hi, unsigned int lo) {
     return ((unsigned long)be32(hi) << 32) | be32(lo);
 }
 
-/* 字符串比较（不依赖 libc） */
+    /* 字符串比较（不依赖 libc） */
 static int str_eq(const char *a, const char *b) {
     while (*a && *b) { if (*a != *b) return 0; a++; b++; }
     return *a == *b;
@@ -48,7 +48,7 @@ void dtb_dump_header(unsigned long paddr) {
     kprintf("  off_struct=%d off_strings=%d\n", be32(h->off_dt_struct), be32(h->off_dt_strings));
 }
 
-/* dtb_relocate：把 DTB 从 QEMU 传入的原地址拷贝到 dtb_copy 安全区
+    /* dtb_relocate：把 DTB 从 QEMU 传入的原地址拷贝到 dtb_copy 安全区
    返回新的 DTB 地址；若原 DTB 非法或过大则截断拷贝 */
 unsigned long dtb_relocate(unsigned long src) {
     struct fdt_header *h = (struct fdt_header *)src;

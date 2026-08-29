@@ -54,8 +54,24 @@ BSS 清零确保未初始化变量为 0，不依赖 QEMU 冷启动"恰好为 0"�
 `kernel_end = align_up(__bss_end,4K)`，`[kernel_end, ram_end)` 逐页 `*(p)=free_list` 入链；`alloc_page` 弹出并清零，`free_page` 推回。
 
 ### 4.2 2MB 块 MMU（identity）
-`pg_l0/pg_l1/pg_l2_dev/pg_l2_ram` 4 张 4K 对齐表：
-`L0[0]→L1, L1[0]→L2_dev(0-1G,串口0x09000000+ GIC 0x08000000), L1[1]→L2_ram(1-2G,内核 RAM)`，64 个 2MB 块映射 128MB；`MAIR=0x04FF, TCR(T0SZ16/T1SZ16,TG 4K,SH Inner, WB, IPS 40bit), TTBR0/1=pg_l0, TLBI, SCTLR.M/C/I=1`。开后 `kprintf` 仍通，证明 identity 映射正确。
+
+4 张 4K 对齐表 `pg_l0/pg_l1/pg_l2_dev/pg_l2_ram`，4KB 粒度下索引位宽：`L0(512GB) → L1(1GB) → L2(2MB)`：
+
+```c
+pg_l0[0] = pg_l1 | 0x3;              /* L0[0]→L1（表描述符低2位=11） */
+pg_l1[0] = pg_l2_dev | 0x3;          /* L1[0]→L2_dev：0-1G 设备区 */
+pg_l1[1] = pg_l2_ram | 0x3;          /* L1[1]→L2_ram：1-2G 内核 RAM */
+
+/* L2_dev：只映射 UART 0x09000000 所在 2MB 块（索引=0x09000000>>21=72）与 GIC 0x08000000 */
+pg_l2_dev[72] = 0x09000000 | AF(1<<10) | SH_inner(3<<8) | AP(0<<6) | AttrIdx(1)<<2 | 0x1;
+
+/* L2_ram：identity 映射 0x40000000 起 64 个 2MB 块 = 128MB 普通内存 */
+for (i=0;i<64;i++) pg_l2_ram[i] = (0x40000000 + i*2MB) | AF | SH | AP | AttrIdx(0)<<2 | 0x1;
+```
+
+- **描述符**：低 2 位 `01`=块映射（指向物理地址）、`11`=表映射（指向下一级页表）；`AF`(bit10) 访问位、`SH`(bit8-9) 共享属性、`AP`(bit6-7) 权限（`00`=仅 EL1）、`AttrIdx`(bit2-4) 选 MAIR 属性。
+- **寄存器**：`MAIR=0x04FF`（Attr0=0xFF Normal WBWA、Attr1=0x04 Device）；`TCR` 设 T0SZ/T1SZ=16、4KB 粒度、Inner SH、WB、IPS=40bit；`TTBR0/TTBR1` 都写 `pg_l0`（本阶段单地址空间 identity，双表同值）；`TLBI VMALLE1` 刷新；`SCTLR.M/C/I` 开 MMU。
+- 开后 `kprintf` 仍通，证明串口与 RAM 的 identity 映射正确。
 
 *编译注意*：清空页表循环会被向量化为 NEON，EL1 未开 FP 会 `Unknown EC`，需 `-mgeneral-regs-only`。
 
@@ -63,7 +79,28 @@ BSS 清零确保未初始化变量为 0，不依赖 QEMU 冷启动"恰好为 0"�
 
 ## 5. `heap.h/c` — kmalloc
 
-每块 `struct block{size,next,free}`，首次适配，过大分裂，不够则 `add_page()` 要一页；`kfree` 标记空闲并与后继合并。
+每块 `struct block{size,next,free}`（size 含头部），空闲链表首次适配：
+
+```c
+void *kmalloc(unsigned long size) {
+    need = (size + sizeof(struct block) + 7) & ~7UL;   /* 数据+头，8 字节对齐 */
+    for (cur = head; cur; cur = cur->next) {
+        if (cur->free && cur->size >= need) {
+            if (cur->size >= need + sizeof(struct block) + 16) {  /* 块过大则分裂 */
+                n = (struct block*)((unsigned long)cur + need);   /* 就地切出新块 */
+                n->size = cur->size - need;  n->free = 1;  n->next = cur->next;
+                cur->size = need;  cur->next = n;           /* 前半归本次分配 */
+            }
+            cur->free = 0;
+            return (void*)((unsigned long)cur + sizeof(struct block));
+        }
+    }
+    if (add_page() == 0) return 0;   /* 页耗尽：返回 NULL，不再无限递归 */
+    return kmalloc(size);            /* 拿到新页后重试一次 */
+}
+```
+
+`kfree` 标记空闲并尝试与**后继**连续块合并（`b + b->size == b->next`）；`add_page` 向页分配器要一页切成大空闲块，失败返回 0 让 `kmalloc` 返回 NULL 而非无限递归。
 
 ---
 
@@ -115,6 +152,8 @@ mmu: enabled (identity map RAM + UART)
 MMU test: kprintf still works after enable
 kmalloc a=0x47ffe018 b=0x47ffe050
 a = ABCDEFGHIJ
+kmalloc c=0x47ffe018 (reuse a?)
+heap: 3 blocks
 Phase 1 done. System halt.
 ```
-`DTB relocated` 证明搬运生效，`MMU test` 后串口仍通，堆复用 `a` 地址验证分裂/合并均正常。
+`DTB relocated` 证明搬运生效，`MMU test` 后串口仍通；`kfree(a)` 后 `kmalloc(16)` 的 `c=0x47ffe018` 复用 `a` 的地址，验证分裂/合并均正常。

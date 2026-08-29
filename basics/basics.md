@@ -34,7 +34,7 @@ hang:
 - `and x1, x1, #3` 把编号抠出来；`cbz x1, core_zero` 意思是"如果是 0 号核心就跳去 `core_zero` 干活，否则……"。
 - 非 0 号核心执行 `wfe`（Wait For Event，低功耗休眠）后 `b hang` 死循环——这就是 **parking（停车）**：闲着别捣乱。
 
-> 呼应 chat：你在 `boot.S` 里一开始就埋下了多核的种子。Phase 7 会让这些休眠核心醒来参与调度。
+> 呼应 chat：你在 `boot.S` 里一开始就埋下了多核的种子。后续阶段（SMP）会让这些休眠核心醒来参与调度。
 
 ### 1.2 设置栈（这里是隐患所在）
 
@@ -133,6 +133,16 @@ void uart_print(const char *str) {
 
 所有命令都在本文件夹（`basics/`）内执行。前置工具：`aarch64-elf-gcc`、`aarch64-elf-as`、`qemu-system-aarch64`（均已安装）。
 
+### Windows (PowerShell / CMD)
+```powershell
+aarch64-elf-as boot.S -o boot.o
+aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra
+aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o kernel.o -lgcc
+aarch64-elf-objcopy -O binary kernel.elf kernel.bin
+qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
+```
+
+### macOS / Linux
 ```bash
 # 1) 汇编启动代码
 aarch64-elf-as boot.S -o boot.o

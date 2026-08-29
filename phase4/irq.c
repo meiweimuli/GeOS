@@ -1,4 +1,4 @@
-/* irq.c — 中断分发（衔接 GIC 与定时器） */
+    /* irq.c — 中断分发（衔接 GIC 与定时器） */
 
 #include "kprintf.h"
 #include "timer.h"
@@ -17,7 +17,7 @@ void irq_disable(void) {
     __asm__ volatile("msr daifset, #2" ::: "memory");
 }
 
-/* 被 vectors.S 的 IRQ 入口调用（此时已保存现场，regs/type 可用于调试） */
+    /* 被 vectors.S 的 IRQ 入口调用（此时已保存现场，regs/type 可用于调试） */
 void handle_irq(struct pt_regs *regs, int type) {
     (void)regs; (void)type;
     unsigned int iar = *(volatile unsigned int *)(GICC_BASE + GICC_IAR);
@@ -34,6 +34,6 @@ void handle_irq(struct pt_regs *regs, int type) {
         kprintf("[IRQ %d] ", irq_id);
     }
 
-/* 写 EOIR 通知 GIC 中断处理完成 */
+    /* 写 EOIR 通知 GIC 中断处理完成 */
     *(volatile unsigned int *)(GICC_BASE + GICC_EOIR) = iar;
 }
