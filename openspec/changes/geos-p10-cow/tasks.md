@@ -24,4 +24,4 @@
 
 - [ ] 5.1 COW 演示：fork 后父子写共享初始页各自私有；统计物理页节省量（COW 前后页数对比）；缺页计数打印；验证：QEMU 输出符合预期。
 - [ ] 5.2 撰写 `phase10.md`：差异表 + struct page/refcount/COW/写缺页/demand paging 每代码块逐行中文讲解 + Windows/macOS 运行命令 + 真实 QEMU 输出。**硬指标验收（对照 AGENTS.md，全部满足才可勾选）**：① 用 `diff -rq phase9/ phase10/`（排除 kernel.bin 与构建产物）列出本 phase 新增/修改文件清单；② 统计 phase10.md 中讲解代码块数（` ```c `/` ```.S ` 围栏数）≥ 清单文件数；③ 清单中每个文件在 phase10.md 都有对应讲解代码块（逐一对照）；④ 每个讲解为中文逐行注释，解释"做什么/为什么"，非复述代码；⑤ `make && qemu` 实测输出与文档记录一致。
-- [ ] 5.3 更新 `KNOWLEDGE.md`：在第 1.4/第 5 章补充"虚拟内存深化"小节（struct page/refcount、PTE 软件位 COW、写缺页服务、demand paging、缺页先服务后终止），并登记进第 9 章阅读路线表；验证：知识文档与 phase10 代码一致。
+- [ ] 5.3 更新 `KNOWLEDGE.md`（通用知识定位：写机制原理，不写 GeOS 实现细节——实现讲解归 phase10.md）：在第 5 章补充"虚拟内存机制"词条（struct page 与引用计数、写时复制原理、按需调页原理、PTE 软件位用法、缺页处理流程——原理层），标注 `file:line` 回查源码；登记进第 9 章阅读路线表；验证：词条为原理层通用知识，file:line 回查成立。

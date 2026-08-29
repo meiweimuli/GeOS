@@ -26,4 +26,4 @@
 - [ ] 6.1 演示程序：hello.c（printf+argv）、malloc-test.c、crash.c、float.c、args.c——全走 libc 无裸 syscall；验证：QEMU 全跑通。
 - [ ] 6.2 演示发现内核缺口（如 kill/abort）时小补 syscall 并记录；验证：补后演示程序行为正确。
 - [ ] 6.3 撰写 `phase7.md`：差异表 + libc 每个文件逐行中文讲解 + Windows/macOS 运行命令 + 真实 QEMU 输出。**硬指标验收（对照 AGENTS.md，全部满足才可勾选）**：① 用 `diff -rq phase6/ phase7/`（排除 kernel.bin 与构建产物）列出本 phase 新增/修改文件清单；② 统计 phase7.md 中讲解代码块数（` ```c ` 围栏数）≥ 清单文件数；③ 清单中每个文件在 phase7.md 都有对应讲解代码块（逐一对照）；④ 每个讲解为中文逐行注释，解释"做什么/为什么"，非复述代码；⑤ `make && qemu` 实测输出与文档记录一致。
-- [ ] 6.4 更新 `KNOWLEDGE.md`：新增"用户侧最小 C 库"章节（crt0 职责与启动流程、syscall wrapper 与 errno 契约、printf/malloc/string 实现要点、user/ 构建体系），并登记进第 9 章阅读路线表；验证：知识文档与 phase7 代码一致。
+- [ ] 6.4 更新 `KNOWLEDGE.md`（通用知识定位：写机制原理，不写 GeOS 实现细节——实现讲解归 phase7.md）：新增"用户侧 C 库"词条（crt0 启动职责、libc 与 syscall 的分工与 errno 契约、printf 格式化实现要点、malloc 空闲链表算法、string 惯用法——原理层），标注 `file:line` 回查源码；登记进第 9 章阅读路线表；验证：词条为原理层通用知识，file:line 回查成立。

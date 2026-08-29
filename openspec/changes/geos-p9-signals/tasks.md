@@ -22,4 +22,4 @@
 
 - [ ] 5.1 演示：handler-sigsegv.c（捕获 SIGSEGV 打印并继续）、kill-demo.c（父子 kill 通知）、mask-demo.c（屏蔽-解除-递达）；验证：QEMU 全跑通。
 - [ ] 5.2 撰写 `phase9.md`：差异表 + 信号机制每代码块逐行中文讲解（重点：trampoline/帧布局/sigreturn）+ Windows/macOS 运行命令 + 真实 QEMU 输出。**硬指标验收（对照 AGENTS.md，全部满足才可勾选）**：① 用 `diff -rq phase8/ phase9/`（排除 kernel.bin 与构建产物）列出本 phase 新增/修改文件清单；② 统计 phase9.md 中讲解代码块数（` ```c `/` ```.S ` 围栏数）≥ 清单文件数；③ 清单中每个文件在 phase9.md 都有对应讲解代码块（逐一对照）；④ 每个讲解为中文逐行注释，解释"做什么/为什么"，非复述代码；⑤ `make && qemu` 实测输出与文档记录一致。
-- [ ] 5.3 更新 `KNOWLEDGE.md`：在第 5 章补充"信号"小节（pending/mask/handler 表、kill/signal/sigreturn、用户栈信号帧与 trampoline、默认动作与可捕获性、fault 与信号联动），并登记进第 9 章阅读路线表；验证：知识文档与 phase9 代码一致。
+- [ ] 5.3 更新 `KNOWLEDGE.md`（通用知识定位：写机制原理，不写 GeOS 实现细节——实现讲解归 phase9.md）：在第 5 章补充"信号机制"词条（信号模型：pending/mask/handler、递达点与异步语义、信号帧与 trampoline 原理、默认动作与可捕获性、fault 与信号关系——原理层），标注 `file:line` 回查源码；登记进第 9 章阅读路线表；验证：词条为原理层通用知识，file:line 回查成立。

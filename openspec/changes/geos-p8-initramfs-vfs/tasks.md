@@ -28,4 +28,4 @@
 ## 6. 文档
 
 - [ ] 6.1 撰写 `phase8.md`：差异表 + VFS/initramfs/exec-from-path 每代码块逐行中文讲解 + Windows/macOS 运行命令 + 真实 QEMU 输出。**硬指标验收（对照 AGENTS.md，全部满足才可勾选）**：① 用 `diff -rq phase7/ phase8/`（排除 kernel.bin 与构建产物）列出本 phase 新增/修改文件清单；② 统计 phase8.md 中讲解代码块数（` ```c `/` ```.S ` 围栏数）≥ 清单文件数；③ 清单中每个文件在 phase8.md 都有对应讲解代码块（逐一对照）；④ 每个讲解为中文逐行注释，解释"做什么/为什么"，非复述代码；⑤ `make && qemu` 实测输出与文档记录一致。
-- [ ] 6.2 更新 `KNOWLEDGE.md`：新增"文件系统（VFS/initramfs）"章节（fd 表与 file 对象、file_ops 表、cpio newc 格式解析、exec-by-path、fstat/isatty 语义），并登记进第 9 章阅读路线表；验证：知识文档与 phase8 代码一致。
+- [ ] 6.2 更新 `KNOWLEDGE.md`（通用知识定位：写机制原理，不写 GeOS 实现细节——实现讲解归 phase8.md）：新增"文件系统"词条（文件描述符与 file 对象、VFS file_ops 抽象、cpio newc 归档格式、exec-by-path 语义、fstat/isatty 约定——原理层），标注 `file:line` 回查源码；登记进第 9 章阅读路线表；验证：词条为原理层通用知识，file:line 回查成立。

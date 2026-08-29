@@ -32,4 +32,4 @@
 
 - [x] 6.1 新增 `user/hello-args.c`（打印 argc/argv）、`user/crash.c`（故意 NULL 解引用）、`user/float.c`（浮点），沿用 user_elf 嵌入流程；验证：三个演示程序在 QEMU 全跑通。
 - [x] 6.2 撰写 `phase6.md`：差异表 + 每个新增/修改代码块的逐行中文讲解 + Windows/macOS 运行命令 + 真实 QEMU 输出。**硬指标验收（对照 AGENTS.md，全部满足才可勾选）**：① 用 `diff -rq phase5/ phase6/`（排除 kernel.bin 与构建产物）列出本 phase 新增/修改文件清单；② 统计 phase6.md 中讲解代码块数（` ```c `/` ```.S ` 围栏数）≥ 清单文件数；③ 清单中每个文件在 phase6.md 都有对应讲解代码块（逐一对照）；④ 每个讲解为中文逐行注释，解释"做什么/为什么"，非复述代码；⑤ `make && qemu` 实测输出与文档记录一致。
-- [x] 6.3 更新 `KNOWLEDGE.md`：在第 5 章补充"用户态地基"小节（缺页→杀进程、ABI 初始栈布局、execve 传参、CPACR/FPU、brk、copy_from_user、sys_call_table、负 errno），并登记进第 9 章阅读路线表；验证：知识文档与 phase6 代码一致。
+- [x] 6.3 更新 `KNOWLEDGE.md`（通用知识定位：写机制原理，不写 GeOS 实现细节——实现讲解归 phase6.md）：在第 5 章补充"用户态地基"词条（EL0 运行与 EL1 内核切换、进程地址空间布局、用户栈 ABI 初始布局、系统调用 ABI（参数寄存器/负 errno 约定）、FPU 状态与 CPACR、brk 堆约定、copy_from_user 地址校验原则），标注 `file:line` 回查源码；登记进第 9 章阅读路线表；验证：词条为原理层通用知识，file:line 回查成立。

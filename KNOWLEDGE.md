@@ -1,9 +1,10 @@
-# GeOS 知识参考书（阅读本项目的必备知识）
+# GeOS 知识参考书（通用知识）
 
-> 本文档是阅读 GeOS 各阶段源码（`basics/`、`phase0/`~`phase5/`）时对照查询的参考书，
-> 覆盖：ARM64 架构（寄存器/指令/异常/MMU）、ELF、设备树、裸机 C 惯用法、操作系统原理、QEMU、编译与链接、调试。
-> 每个词条都尽量讲到**原理层**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 便于回查。
-> 建议按 `basics` → `phase0` → … → `phase5` 顺序阅读源码，同时用本文档查词条。
+> 本文档是**通用知识参考书**，覆盖阅读与实现一个 ARM64 教学内核所需的原理层知识：
+> ARM64 架构（寄存器/指令/异常/MMU）、ELF、设备树、裸机 C 惯用法、操作系统原理、QEMU、编译与链接、调试。
+> 每个词条讲**通用机制原理**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 仅用于回查对照。
+> **不写 GeOS 具体实现**——逐行实现讲解见各 `phaseN.md`，阶段计划见 `openspec/changes/`。
+> 建议按 `basics` → `phase0` → … 顺序读源码，同时用本文档查词条。
 
 ---
 
@@ -446,45 +447,41 @@ ELF 文件
 - 一个 PT_LOAD 段通常包含多个节（如 `.text+.rodata` 合成可读可执行段，`.data+.bss` 合成可写段）。
 - `.bss` 节在文件里**没有内容**（`sh_offset` 指向 0），但 `memsz` 计它。
 
-## 2.6 本项目用户程序的两种形态
+## 2.6 加载用户程序：扁平二进制与完整 ELF
 
-### 2.6.1 扁平二进制（`user_exec.bin` → 嵌入内核）
-1. `user_exec.S` 汇编出位置无关代码（只用 `adr`/寄存器，无绝对地址）；
+### 2.6.1 扁平二进制（位置无关代码 + 去除文件头）
+1. 用位置无关代码（只用 `adr`/寄存器、无绝对地址）写程序；
 2. `objcopy -O binary` 去掉 ELF 头 → 纯字节；
-3. `make regen-user` 用 Python 转成 C 数组 `user2_elf[]` 嵌进 `user_elf.c`；
-4. 运行时 `sys_exec` 判断 `user2_elf[0] != 0x7f` → 按扁平二进制：`map_page(0x400000)` 直接拷字节。
+3. 加载器把纯字节拷到目标地址，设置入口即可运行。
 
-**为什么能原样运行**：代码全 PC 相对（`adr x1,msg`）+ 系统调用号硬编码，
-复制到 0x400000 后，`adr` 相对 PC 算地址，msg 就在同一页内，位置无关成立。
+**为什么能原样运行**：代码全 PC 相对（`adr`），复制到任意地址后 `adr` 相对 PC 算地址，
+同页内数据引用仍然正确——**位置无关**（PIC）。代价：不能跨页远引用、不能有绝对数据指针。
 
-### 2.6.2 真实 ELF（`elf_load` 路径）
-`elf_load` 检测 `0x7f ELF` 魔数后：
+### 2.6.2 完整 ELF（按 PT_LOAD 映射）
+加载器识别 `0x7f ELF` 魔数后：
 1. 取 `e_entry` 作为入口；
-2. 遍历每个 PT_LOAD；
-3. 按页对齐把 `memsz` 分成若干 4KB 页，`alloc_page` + `map_page(EL0 RW)`；
-4. 从 `p_offset` 拷 `filesz` 字节（截断到页边界）；
-5. 多余区靠 `alloc_page` 清零保证。
+2. 遍历每个 `PT_LOAD` 段；
+3. 按页对齐把段映射进内存，权限按 `p_flags`（R/W/X）设置；
+4. 从 `p_offset` 拷 `filesz` 字节；`memsz > filesz` 的差额清零（BSS 区）。
 
-**为什么不直接支持任意 ELF**：教学版只处理 PT_LOAD、假设页对齐、单段、无重定位、
-无栈/堆段、无动态链接。真实 ELF 有几十种程序头类型、符号重定位、GOT/PLT 等。
+**加载器的能力边界**：教学加载器只处理 PT_LOAD、假设页对齐、无重定位、无动态链接。
+真实 ELF 有几十种程序头类型、符号重定位、GOT/PLT、`PT_INTERP` 等。
 
-### 2.6.3 为什么 init_user 字符串要逐字节构造
-用户代码页是从内核函数体（编译产物）**逐字节复制**的。如果代码里有
-`const char *s = "hello"`，这个指针在编译时被解析为 `.rodata` 的**绝对地址**
-（如 0x4008xxxx，内核空间）。复制到用户页后指针没变，用户态访问 0x4008xxxx
-会落到内核页/未映射页 → Data Abort。所以 `init_user` 把字符串在栈上逐字节拼
-（`phase5/kernel.c`），栈在 0x410000 已映射，位置自然正确。
+### 2.6.3 拷贝进用户空间的绝对地址陷阱
+把编译产物（含 `.rodata` 字符串）整体复制到**另一地址**运行时，代码里的绝对指针
+（`ldr x0,=sym` 生成的地址常量）仍指向原链接地址，换空间后落到未映射页 → Data Abort。
+两种解法：① 代码必须位置无关（PC 相对寻址）；② 加载地址必须等于链接地址。
+（本项目早期用栈上逐字节拼串规避，回查 `phase5/kernel.c`。）
 
 ## 2.7 链接与重定位（概念层）
 - **重定位**：`.o` 里的符号地址未定，链接器分配最终地址并回填。
   绝对寻址（`ldr x0,=sym`）回填完整 64 位；PC 相对（`bl`/`adr`）回填偏移。
 - **链接地址 vs 加载地址**：链接地址 = 链接器假设程序要放的地址；加载地址 = 实际放的地址。
-  内核两者都是 0x40080000（QEMU 规定），所以 `ldr x0,=__bss_start` 才能命中。
-  若加载地址 ≠ 链接地址，绝对寻址全错（这是裸机最常见的"跑飞"原因）。
-- **为什么 `.text.boot` 必须排最前**（`linker.ld:12-15`）：QEMU 从镜像首字节执行，
+  若两者不同，绝对寻址全错——这是裸机最常见的"跑飞"原因。
+- **为什么 `.text.boot` 必须排最前**（`linker.ld:12-15`）：CPU 从镜像首字节执行，
   第一字节必须是 `_start`。
-- **`user_exec` 用 `-Ttext 0x400000`**：单独链接，让用户程序以 0x400000 为基址编译，
-  加载后入口/绝对地址与链接一致。
+- **用户程序独立链接**：单独以目标基址链接（如 `-Ttext 0x400000`），加载后入口/绝对地址
+  与链接一致，才能用绝对寻址。
 
 # 第 3 章 设备树（DTB / Flattened Device Tree）
 
@@ -547,28 +544,29 @@ ARM64 是小端，但 **FDT 强制所有多字节值大端**。
 `be32()` 用 `__builtin_bswap32` 交换字节序（`dtb.c:28-33`）。
 这是"协议固定端序"的典型——不管 CPU 什么端序，协议说自己是什么就得转换。
 
-## 3.3 `dtb_get_memory` 逐行（`dtb.c:66-124`）
-1. 验证 magic；
-2. 定位 structure/strings 块；
-3. 循环读 token：
-   - `0x1` BEGIN_NODE：记录 `cur_node`（节点名），跳过名字 + NUL，4 字节对齐；
-   - `0x3` PROP：读 len/nameoff，取名字，若当前节点名以 `memory` 开头且属性名是 `reg` →
-     按 2+2 或 1+1 或兜底解析出 base/size，返回；
-   - `0x2`/`0x4`/`0x9` 处理结束/跳过；
-4. 找不到返回 -1。
+## 3.3 解析 memory 节点（通用流程 + 回查）
+解析 DTB 定位内存范围的通用流程：
+1. 验证 `magic == 0xd00dfeed`，确认为 DTB；
+2. 读 header 的 `off_dt_struct` 定位 structure block 起点；
+3. 顺序遍历 token：`BEGIN_NODE` 记录当前节点名，`PROP` 读取属性；
+4. 匹配节点名以 `memory` 开头且属性名为 `reg` 的条目；
+5. 按根节点 `#address-cells`/`#size-cells`（如 2+2）把 `reg` 的 cell 拼成 base/size；
+6. 找不到返回错误。
 
-**为什么 `str_startswith(cur_node,"memory")`**：节点全名是 `memory@40000000`
-（含地址后缀），用前缀匹配而非全等。
+注意两点（通用经验）：
+- 节点全名带地址后缀（`memory@40000000`），匹配用**前缀**而非全等；
+- `reg` 是几 cell，由父节点 `#address-cells`/`#size-cells` 决定，解析前必须先读这两个属性。
+（本项目实现回查 `phase1/dtb.c:66-124`。）
 
-## 3.4 `dtb_relocate`：为什么必须搬移（`dtb.c:53-64`）
-QEMU 把 DTB 放在 RAM 内（如 0x44000000）。`mm_init` 会把内核映像后所有内存
-挂进空闲链表；`alloc_page` 分配后**清零**（`mm.c:37`）。若 DTB 原地不动，
-极可能被分配清零 → 后续 `dtb_get_memory` 读到全 0（magic 失败）。
-所以先把 ≤2MB 的 DTB 拷到静态缓冲 `dtb_copy[DTB_MAX_SIZE]`（`dtb.c:25`，
-`aligned(8)`），返回新地址。
+## 3.4 引导期数据为什么必须提前搬移
+内核启动时，固件把 DTB/initrd 放在 RAM 中并把地址传给内核（`x0`）。内核随后初始化
+页分配器时，会把"内核映像之后的所有空闲内存"纳入管理——**包括 DTB 所在区域**。
+若不提前搬移，分配器可能把这块内存分配出去并清零，之后读 DTB 就是全 0（magic 失败）。
+所以内核应在内存管理启用前，把 DTB 拷到自己的安全缓冲（注意对齐），再用新地址解析。
+（本项目实现回查 `phase1/dtb.c:53-64`。）
 
 **更深的坑**：如果不清 DTB 就被覆盖，可能不是 magic 失败而是"假成功"——
-恰好被别的数据填充成合法值。所以测试时若内存值怪异，先怀疑 DTB 被踩。
+恰好被别的数据填充成合法值。调试时若内存值怪异，先怀疑引导数据被踩。
 
 ## 3.5 FDT 对齐规则
 - 节点名、属性数据都按 4 字节对齐（`(p + 3) & ~3`）；
@@ -688,24 +686,24 @@ unsigned long paddr = (unsigned long)pt;                    // 指针→整数
 （`mm.c:24` 把它当链表结点写入指针）。整数与指针同宽（AArch64 都是 64 位），
 直接转换是安全且有意的。
 
-# 第 5 章 操作系统原理（与本项目对应）
+# 第 5 章 操作系统原理（通用原理 + 项目回查）
 
-## 5.1 启动流程（boot 的五个阶段）
+## 5.1 启动流程（通用：从上电到进 C 的必经阶段）
 
-| 阶段 | 对应文件 | 做了什么 |
+| 阶段 | 做了什么 | 回查 |
 |---|---|---|
-| 上电 | — | QEMU 从 EL2 开始，`x0`=DTB 地址 |
-| 早期汇编 | `boot.S` | 多核停车、判断 EL、EL2→EL1、清 BSS、内核栈、`VBAR_EL1` |
-| 架构初始化 | `phase1 mm.c` | MMU/页表/MAIR/TCR |
-| 堆 | `heap.c` | kmalloc/kfree |
-| 中断 | `gic.c`/`timer.c` | GIC 初始化、定时器 |
-| 进程/线程 | `proc.c` `sched.S` | 创建/切换/调度/退出 |
-| 系统调用 | `syscall.c` `vectors.S` | SVC 陷入分发 |
+| 上电 | CPU 从高特权级开始，`x0` = DTB 地址 | `boot.S` |
+| 早期汇编 | 多核停车、判断 EL、降 EL、清 BSS、内核栈、装向量表 | `boot.S` |
+| 架构初始化 | MMU/页表/MAIR/TCR | `phase1/mm.c` |
+| 堆 | kmalloc/kfree | `heap.c` |
+| 中断 | 中断控制器初始化、定时器 | `gic.c`/`timer.c` |
+| 进程/线程 | 创建/切换/调度/退出 | `proc.c` `sched.S` |
+| 系统调用 | SVC 陷入分发 | `syscall.c` `vectors.S` |
 
-**boot.S 每步为什么**：
+**早期汇编每步为什么**：
 1. **多核停车**：`mpidr_el1[1:0]` 是核号（`boot.S:14-15`），非 0 核 `wfe` 死等。
    为什么：多核同时初始化共享变量（BSS、页表）会竞争；先单核跑通最简单。
-2. **降 EL**：QEMU 可能 EL2 启动。EL1 内核不该跑在 EL2（特权高、行为不同）。
+2. **降 EL**：固件可能在 EL2 启动。EL1 内核不该跑在 EL2（特权高、行为不同）。
    `drop_to_el1` 用标准"eret 模板"（设 HCR/ELR/SPSR → eret）。
 3. **清 BSS**：`.bss` 变量初值必须 0（C 语义），硬件不保证。`__bss_start→__bss_end` 逐 8 字节写 0
    （`boot.S:51-59`）。
@@ -717,15 +715,14 @@ unsigned long paddr = (unsigned long)pt;                    // 指针→整数
 
 ### 5.2.1 中断完整路径
 ```
-外设（定时器 PPI27 触发）
+外设（如定时器触发）
  → GIC Distributor（记录 pending）
  → CPU Interface（向 CPU 发 IRQ 信号）
  → CPU 硬件：PC 跳到 VBAR_EL1+0x480（EL0 IRQ 槽），DAIF.I 置 1
- → SAVE_EL0/EL1 保存 34 个寄存器到栈
- → handle_irq(regs)：读 GICC_IAR 得中断号
-    → 是 27/30：tick++，timer_reload 重装定时器，schedule() 切换任务
+ → 入口保存现场（寄存器全部入栈）
+ → 中断处理：读 GICC_IAR 得中断号 → 分发处理
  → 写 GICC_EOIR 通知 GIC"处理完"
- → RESTORE 恢复现场
+ → 恢复现场
  → eret 返回被中断点
 ```
 
@@ -735,20 +732,16 @@ unsigned long paddr = (unsigned long)pt;                    // 指针→整数
   - `GICC_IAR`（读）：读出"当前该处理的中断号"，读它也确认中断送达；
   - `GICC_EOIR`（写）：写回中断号，通知"处理完毕"——**漏写 EOIR 会导致中断不再触发**；
   - `GICC_PMR`：优先级掩码（低于此值的中断被忽略）；`GICC_CTLR`：使能 CPU 接口。
-- **中断号**：SGI 0-15（核间）、PPI 16-31（每核私有，本项目定时器 PPI27）、SPI 32+（共享外设）。
+- **中断号**：SGI 0-15（核间）、PPI 16-31（每核私有）、SPI 32+（共享外设）。
 
-**本项目初始化**（`phase2/gic.c`）：
+**GIC 初始化的一般顺序**（本项目回查 `phase2/gic.c`）：
 ```
-GICD_CTLR=0 → 关 Distributor 再配置
-ISENABLER0 |= (1<<27)|(1<<30)   ← PPI27 虚拟定时器 + PPI30 物理（本代码用 27）
-GICD_CTLR=3 → 开 Distributor（允许组0+组1）
-GICC_CTLR=1 → 开 CPU 接口
-GICC_PMR=0xFF → 优先级掩码全放行
+关 Distributor（GICD_CTLR=0）→ 配置使能/优先级 → 开 Distributor（GICD_CTLR=3）
+→ 开 CPU 接口（GICC_CTLR=1）→ 设优先级掩码（GICC_PMR=0xFF）
 ```
 
 **ISENABLER 位计算**：`ISENABLER(n) = 0x100 + 4*n`，每个寄存器管 32 个中断。
-PPI27 → 组 0（0-31）→ `ISENABLER0` 的 bit27。`gic_enable_irq(irq)` 泛化：
-`n = irq>>5`、`bit = irq&31`。
+中断号 irq → `n = irq>>5`、`bit = irq&31`。
 
 ### 5.2.3 为什么现场要保存全部寄存器
 中断会把正在运行的任何程序打断。程序可能运行到任意指令（寄存器都有活值）。
@@ -769,45 +762,35 @@ PPI27 → 组 0（0-31）→ `ISENABLER0` 的 bit27。`gic_enable_irq(irq)` 泛�
 见 1.1.2：切换是"函数调用边界"，x0-x18 本就无跨调用存活义务。
 `cpu_switch_to(prev,next)` 只需存/取 x19-x28 + fp + sp + lr。
 
-### 5.3.2 cpu_switch_to 偏移表（`phase3/4/5 sched.S`）
-```c
+### 5.3.2 上下文结构：保存 callee-saved 寄存器
+切换函数 `cpu_switch_to(prev,next)` 把 callee-saved 寄存器写入 prev 的上下文结构，
+再读 next 的上下文结构恢复。结构布局按实现而定（回查 `phase3/4/5 sched.S`）：
+```
 struct cpu_context {
-    unsigned long x19;   /* @0   */
-    unsigned long x20;   /* @8   */
-    ... 
-    unsigned long fp;    /* @80  */
-    unsigned long sp;    /* @88  */
-    unsigned long pc;    /* @96  */
-};                        /* 共 104 字节 */
+    x19, x20, ... x28, fp, sp, pc   /* 都是 64 位，顺序由汇编的 stp 偏移决定 */
+};
 ```
-汇编侧：
-```asm
-stp x19,x20,[x0,#0]   ; x0=prev，存
-...
-stp x29,x2,[x0,#80]   ; x29=fp，x2 先暂存 sp
-str x30,[x0,#96]      ; lr→pc
-...（对称恢复 next）
-mov sp,x2
-ret                   ; 跳到 next 的 pc（lr）
-```
+汇编侧要点：
+- 用 `stp` 成对存相邻寄存器（省偏移）；`sp` 先暂存到临时寄存器再写；
+- `pc` 槽实际存的是 `x30`（lr）：`ret` 跳到它，等价于"上次停下的下一条指令"。
+
 **第一次切入 vs 后续切入**：
 - 后续：`pc` = 上次被 `cpu_switch_to` 保存的返回地址，`ret` 回到上次停下的地方。
-- 首次：`pc` = `thread_start`（新线程入口），x19 = 线程函数。`ret` 到 `thread_start`。
+- 首次：`pc` = 新任务入口（如 `thread_start`），参数经 `x19` 传入。
 
-### 5.3.3 调度器（`proc.c schedule`）
+### 5.3.3 调度器（轮转调度的通用形态）
 ```
 schedule():
-  cur = current 槽位
+  cur = 当前任务
   从 cur 的下一个开始找 RUNNABLE 任务
-  找到：next.state=RUNNING；prev（若 RUNNING）→ RUNNABLE
-        current=next
-        （phase5 还切 TTBR0 页表 + tlbi）
+  找到：next 置 RUNNING；prev（若仍 RUNNING）置 RUNNABLE
+        （有地址空间的还要切页表 + 刷 TLB）
         cpu_switch_to(prev,next)
   没找到：直接返回（保持 current）
 ```
-**调用时机**：定时器 IRQ 里（时间片到）；`thread_exit` 主动退出时；`sys_wait` 等待子进程时。
-**为什么 IRQ 里能安全调度**：handle_irq 在已保存现场、IRQ 关闭（DAIF.I=1）状态下执行，
-schedule 切走的 next 会在 `ret_from_irq` 恢复自己的现场——对 next 来说就像"上次被打断后继续"。
+**调用时机**：定时器 IRQ 里（时间片到）；任务主动退出时；等待子进程等阻塞场景。
+**为什么 IRQ 里能安全调度**：中断处理在已保存现场、IRQ 关闭（DAIF.I=1）状态下执行，
+schedule 切走的 next 会在中断返回路径恢复自己的现场——对 next 来说就像"上次被打断后继续"。
 
 ### 5.3.4 线程状态机
 | 状态 | 含义 | 转换 |
@@ -817,74 +800,62 @@ schedule 切走的 next 会在 `ret_from_irq` 恢复自己的现场——对 nex
 | RUNNING | 正在跑 | → RUNNABLE（时间片到/让出）；→ ZOMBIE（退出） |
 | ZOMBIE | 已退出，资源待回收 | → FREE（wait 收割） |
 
-### 5.3.5 线程退出与 UAF（本项目最经典的坑）
-`thread_exit` 不能 `free_page(current->kstack)`——栈正被自己用，free 后继续访问
-就是 use-after-free（崩溃或内存被别的线程用坏）。修复方案（`phase3 proc.c`）：
-1. `thread_exit` 把 kstack 记入全局 `zombie_stacks` 链表（`zombie_push`）；
-2. 立即 `irq_disable(); schedule();` 切走，绝不在退出线程栈上操作；
-3. **下一个获得 CPU 的线程**在切入时（`thread_start` 首行 `bl reap_zombie_stack`）
-   或切换返回处，把 `zombie_stacks` 全部 `free_page`。
+### 5.3.5 线程退出与 use-after-free（经典坑）
+`thread_exit` 不能释放**自己正在使用的内核栈**——free 后继续访问就是 use-after-free
+（崩溃或内存被别的东西用坏）。通用解法（回查 `phase3 proc.c`）：
+1. 退出时把栈记入全局 `zombie_stacks` 链表（`zombie_push`）；
+2. 立即关中断 + `schedule()` 切走，绝不在退出线程栈上操作；
+3. **下一个获得 CPU 的线程**在切入时，把 `zombie_stacks` 里的栈统一释放。
 这样"退出的栈"总是由"别的人"在"不是那块栈"的上下文里释放，安全。
 
-## 5.4 进程与内存隔离（phase5）
+## 5.4 进程与内存隔离
 
 ### 5.4.1 进程 = 线程 + 地址空间
-```c
-struct task_struct {
-    int tid, parent_tid, state, exit_code;
-    unsigned long kstack;   /* 内核栈（每进程一页） */
-    unsigned long ustack;   /* 用户栈物理页 */
-    unsigned long *pg_dir;  /* 进程页表（TTBR0 内容） */
-    struct cpu_context cpu_context;
-};
-```
+进程在实现上 = 执行上下文（寄存器现场/内核栈/调度状态）+ **独立地址空间**。
+教学内核用一份 `task_struct` 同时表达两者（回查 `phase5/proc.c`），
+真实内核把它拆为 `task_struct`（调度/进程）与 `mm_struct`（地址空间），
+以便线程共享 mm、进程各自独立 mm。
 
-### 5.4.2 用户地址空间
+### 5.4.2 用户地址空间布局（通用模式）
 ```
-0x40000000+128MB 内核 RAM（TTBR1 共享，2MB 块，仅 EL1）
-0x400000         用户代码页（4KB，EL0 RWX）
-0x410000         用户栈页（4KB，EL0 RW）
+高地址  内核映射（TTBR1 共享，高权限，仅 EL1 可写）
+低地址  用户代码页（4KB，EL0）
+        用户数据/堆
+        用户栈
 ```
-- `create_user_pgdir`（`mm.c:124-141`）：分配 L0/L1/L2 三页，私有低半 + 共享高半
-  （`l1[1] = pg_l1[1]` 指向内核的 L2_ram，`l1[0]` 私有指向用户 L2）。
-- `map_page`（`mm.c:168-187`）：沿 `pg_dir` 下钻，缺 L3 就 `alloc_page` 现建。
+- 用户地址空间与内核地址空间**分半**：低半（TTBR0）每进程私有，高半（TTBR1）所有进程共享
+  内核映射。这样切换进程只需换 TTBR0（`phase5/mm.c:124-141`）。
+- 页表是**懒分配**：`map_page` 沿 L0→L1→L2→L3 下钻，缺中间级就现场分配（`mm.c:168-187`）。
 
-### 5.4.3 切换地址空间（`proc.c schedule`）
-```c
-if (next->pg_dir) {
-    msr ttbr0_el1, next->pg_dir;   // 换用户空间页表
-} else {
-    msr ttbr0_el1, kernel_pgdir;   // 内核线程用共享内核页表
-}
-tlbi vmalle1; dsb sy; isb;         // 刷 TLB
-cpu_switch_to(prev,next);
+### 5.4.3 切换地址空间（进程切换的关键）
+进程切换时若 next 有自己的地址空间：
 ```
-**为什么每次都要刷 TLB**：TTBR0 换了，旧 VA→PA 缓存可能指向旧进程物理页。
+msr ttbr0_el1, next->pg_dir    // 换用户空间页表
+tlbi vmalle1; dsb sy; isb;     // 刷 TLB
+cpu_switch_to(prev,next)
+```
+**为什么每次都要刷 TLB**：TTBR0 换了，旧的 VA→PA 缓存可能指向旧进程物理页。
 不刷 → 新进程可能看到旧进程内存（安全/正确性双重问题）。
 
-### 5.4.4 fork：复制（本项目教学版）
-- 沿父页表下钻 L0→L1→L2→L3，逐页 `alloc_page` + 内容复制 + `map_page` 到子页表
-  （`proc.c sys_fork`）。
-- 复制 trapframe 到子内核栈顶（`child_regs`），子 `x0=0`（fork 返回 0 给子进程）。
-- 子 `cpu_context.pc = ret_from_fork`（首次切入直接 RESTORE_EL0 进 EL0，不经过 thread_start）。
-- **回滚**：中途 `alloc_page` 失败，用 `copied[]` 记录已复制的页，逐个 `free_page`，
-  再释放 kstack/pgdir——避免泄漏（`proc.c:151-157`）。**这是修复过真实 bug 的地方**：
-  原代码误释放父进程页（双 free/破坏父进程），现在只释放子进程自己的页。
+### 5.4.4 fork 的两种语义
+- **全复制**（教学初版）：沿父页表逐页复制内容到子页表。
+  简单正确，但慢；且中途失败要回滚已复制页（记录清单逐个释放），
+  否则泄漏——注意回滚只能释放子进程自己的页，误放父进程页会双 free。
+- **写时复制（COW）**（真实内核）：父子共享页表项置只读 + COW 标记，
+  首次写时缺页复制。fork 秒回，代价是缺页路径变复杂。
+  （本项目 COW 在 P10 实施，规划见 `openspec/changes/geos-p10-cow`。）
 
 ### 5.4.5 exec：替换镜像
-- 释放旧代码页 `0x400000`（`free_page` + 清 L3 PTE）；
-- 保留用户栈页 `0x410000`（或重新 `map_page` 回 `current->ustack`）；
-- 载入新镜像（ELF 或扁平），重设 `regs->pc`（新入口）、`regs->sp`（用户栈顶）；
-- `tlbi vmalle1; dsb sy; isb` 让新页表生效；
-- 返回到用户态后从新入口执行。
-- **失败语义**：`elf_load`/`alloc_page` 失败返回 -1，且**不破坏原现场**（先判再改）。
+- 释放旧代码页，保留/重建用户栈页；
+- 载入新镜像（ELF 或扁平），重设 `pc`（新入口）、`sp`（用户栈顶）；
+- 刷 TLB 让新页表生效；返回用户态后从新入口执行。
+- **失败语义**：加载/分配失败时**不破坏原现场**（先判断再修改，回查 `phase5/proc.c sys_exec`）。
 
-### 5.4.6 wait 与收割
-- `sys_wait`：循环扫描子进程，遇到 ZOMBIE 就回收（`free_page` 子 kstack +
-  `free_user_pgdir` 子页表/数据页），置 FREE，返回 tid；
-- 无子进程返回 -1；有但未退出 `schedule()` 让出等它。
-- **僵尸/孤儿**：`thread_exit` 把 state 设 ZOMBIE 但不立即回收；`exit_code` 留给父进程读。
-  孤儿（父先退）收养给 tid=1（`proc.c:118`）。这保证 ZOMBIE 总有父可收割，不会永远泄漏。
+### 5.4.6 wait 与收割（僵尸生命周期）
+- `wait`：扫描子进程，遇 ZOMBIE 就回收其资源（内核栈、页表/数据页），置 FREE，返回 tid；
+- 无子进程返回错误；有但未退出则调度让出等待。
+- **僵尸/孤儿**：退出时置 ZOMBIE 但不立即回收，`exit_code` 留给父进程读；
+  孤儿（父先退）收养给 init 进程。保证 ZOMBIE 总有父可收割，不会永远泄漏。
 
 ## 5.5 系统调用（Linux 风格 ABI）
 
@@ -900,12 +871,12 @@ svc #0       → 异常 → 0x400 槽            ...
                 RESTORE_EL0
 ```
 - **调用号放 x8**（Linux 惯例）：`syscall.c` 用 `regs->x[8]` 取。
-- **参数在 x0-x2**（本项目最多 3 个）。
+- **参数在 x0-x2**（教学内核只用前几个；Linux 完整 ABI 参数到 x6，第 9 个起入栈）。
 - **返回值写回 `regs->x[0]`**：`eret` 后用户读 x0 即结果（`syscall.c:51`）。
 - **`svc #0` 的立即数被忽略**——`x8` 才是调用号（这是常见误解）。
 - `raw_syscall`（`kernel.c`）用内联汇编封装，C 用户程序（init_user）直接调。
 
-## 5.6 同步与并发（本项目用"关中断"当锁）
+## 5.6 同步与并发（单核：关中断当锁）
 
 裸机单核下，"原子"就是"关中断"：
 ```c
@@ -914,33 +885,30 @@ irq_disable();   // msr daifset,#2  → 时钟 IRQ 不再进来
 irq_enable();    // msr daifclr,#2
 ```
 **为什么这够用**：单核上能被并发打断的只有中断。关中断 = 独占 CPU 直到重开。
-`thread_exit` 里 `irq_disable()` 后再 `schedule()`，保证"切走前栈不被 IRQ 处理"
-（`proc.c:120-121`）。
-**局限**：多核下关中断只关本核，需要真锁。本项目单核教学版不做多核。
+**局限**：多核下关中断只关本核（其他核照常访问共享内存），需要真锁（自旋锁/信号量）。
+（教学单核版用关中断，`phase5/proc.c:120-121`；多核改造见 `openspec/changes/geos-p11-smp`。）
 
-## 5.7 本项目与真实内核的差距
-| 方面 | 本项目 | 真实内核 |
+## 5.7 教学内核 vs 真实内核的差距
+| 方面 | 教学内核 | 真实内核 |
 |---|---|---|
 | 调度 | 全局数组 + 轮转 | 多级队列、优先级、CFS |
-| 内存 | 固定 2MB+4KB，无虚拟内存 | 交换、mmap、写时复制 |
-| fork | 全复制 | COW（写时复制，页表共享+只读陷阱） |
+| 内存 | 固定映射，无虚拟内存 | 交换、mmap、写时复制 |
+| fork | 全复制 | COW（页表共享 + 只读陷阱） |
 | 同步 | 关中断 | 自旋锁/信号量/RCU |
 | 文件/设备 | 无 | VFS/驱动模型 |
-| 中断 | 单一处理器、无嵌套 | 多核、可重入、bottom-half |
+| 中断 | 单处理器、无嵌套 | 多核、可重入、bottom-half |
 
-## 5.8 用户态地基（phase6）
+## 5.8 用户态地基（通用概念）
 
-P6 让"用 gcc 编译的真 C 程序"跑起来。以下是本阶段沉淀的八个机制。
+让"用 gcc 编译的真 C 程序"在内核上跑起来，需要的用户态地基概念：
 
-### 5.8.1 缺页 → 杀进程（不是死机）
-用户态同步 abort（ESR EC=0x20/0x21/0x24/0x25 且 SPSR.M 为 EL0）不再 `while(1)`，
-而是打印 `PID/PC/FAR/EC` → 置 ZOMBIE + 孤儿收养 → `reap_task` 回收 kstack/pg_dir/fp_ctx
-→ `schedule()` 切走。**这是 P10 COW/demand paging 的同一入口**：届时在此加"能否解决
-缺页"的分支（能就服务，不能才杀）。判定来自 `SPSR_EL1.M[3:2]==0`（EL0t）。
-内核 fault（M 为 EL1）仍打印 + 停机，保持 P5 行为。
+### 5.8.1 用户态异常：隔离而不是死机
+用户态产生同步异常（数据/指令 abort）时，内核应**终止该进程**（打印定位信息 → 回收资源 →
+调度切走），而不是死机——这是"用户态 = 可牺牲"的隔离模型。内核态 fault 仍应停机（内核错不可恢复）。
+实现上依据 `SPSR_EL1.M[3:2]` 区分 EL0/EL1 来源（EC 编码见第 1.3 节）。
 
 ### 5.8.2 ABI 初始栈布局（AAPCS64 / ELF 约定）
-`build_user_stack` 在用户栈页（0x410000 向下）从高到低放：
+程序启动时内核按约定构造初始用户栈（Linux/ELF ABI）：
 ```
 字符串区（argv/envp 的字符本体）
 auxv: AT_NULL（8 字节 0）
@@ -953,41 +921,37 @@ argc
 注意字符串在**高地址**、指针数组在**低地址**；sp 必须 16 字节对齐（AAPCS64）。
 
 ### 5.8.3 execve 传参
-`sys_execve(path, argv, envp)`：先把用户 argv/envp 逐项 `copy_from_user` 进内核缓冲，
-再用 `build_user_stack` 构造新栈，重设 `regs->pc/sp`。**先拷参数、再丢旧镜像、最后加载**
-——坏指针（`-EFAULT`）或未知程序（`-ENOENT`）不会破坏旧现场。path 目前是"嵌入程序名"
-（查 prog_hello/crash/float 表），P8 接 VFS 后改为按路径打开。
+`execve(path, argv, envp)`：先把用户 argv/envp 逐项拷进内核缓冲，再构造新栈，
+重设 `pc`/`sp`。**先拷参数、再丢旧镜像、最后加载**——坏指针或未知程序不会破坏旧现场。
 
 ### 5.8.4 CPACR_EL1 / FPU
-`CPACR_EL1.FPEN=11`（bit20/21）放行 EL0/EL1 浮点。`struct fp_context`
-（q0-q31 + fpcr + fpsr，一页/线程）挂 `task_struct.fp_ctx`，`cpu_switch_to` 里
-eager 保存/恢复（首次切入 `ret_from_fork` 也恢复）。**关键前提**：内核编译带
-`-mgeneral-regs-only` 永不碰 FP，所以切走时的 FP 寄存器就是纯用户状态。
+ARM64 默认禁浮点（访 FP 寄存器触发异常）。`CPACR_EL1.FPEN=11` 放行 EL0/EL1 浮点。
+内核要保存/恢复浮点现场（q0-q31 + fpcr + fpsr）。**关键前提**：内核编译带
+`-mgeneral-regs-only` 永不碰 FP，则切走时的 FP 寄存器就是纯用户状态。
 进阶（lazy）：首次用 FP 再 trap 保存，省内存但需"首用陷阱"分发。
 
 ### 5.8.5 brk 堆
-`task` 增 `brk_start/brk`。`SYS_BRK(addr)`：`addr==0` 查询；增长按页 `map_page`
-（EL0 RW）；收缩 `free_page`+清 PTE；低于堆底拒绝。fork 继承 `brk_start/brk` 与全部
-用户页（代码/栈/堆），exec 重置堆。最小记录，不建 VMA（P10+ 再说）。
+`brk` 是调整进程堆顶的系统调用：`brk(0)` 查询；增长按页映射（EL0 RW）；
+收缩释放页；低于堆底拒绝。fork 继承堆范围与全部用户页；exec 重置堆。
+最小实现只需记录堆底/堆顶，不建 VMA（复杂化见 P10/P12 的 VMA 抽象）。
 
 ### 5.8.6 copy_from_user / copy_to_user
-逐页下钻当前进程页表：必须映射为 4KB 页且 AP=01（EL0 RW），否则返回 `-EFAULT`。
-校验通过后才逐字节拷贝——内核（EL1）访问 EL0 页不受 AP 限制，故不会 fault。
-设计取舍：真实 Linux 用"异常表 fixup"（访问时捕获 fault 修正），本项目用范围预校验，
-教学直观，且 P10 引入 COW 时只需更新这一个函数。
+内核读/写用户内存前必须先校验：该 VA 在当前进程页表中**确实映射**为 EL0 可访问的页，
+否则返回 `-EFAULT`。内核（EL1）访问 EL0 页不受 AP 限制，故校验通过后可直接逐字节拷贝。
+真实 Linux 用"异常表 fixup"（访问时捕获 fault 修正），教学版用范围预校验，更直观。
 
-### 5.8.7 sys_call_table + 负 errno
-分发从 `switch` 改为查 `static const syscall_fn sys_call_table[]`（C99 指定初始化器），
-越界/未实现项 → `-ENOSYS`。返回值统一负 errno（Linux 风格）：成功 `>=0`（write 返回
-字节数），失败为负值（`-EFAULT`/`-ENOSYS`/`-EBADF`/`-ENOMEM`/`-ECHILD`/`-ENOENT`）。
-用户侧约定（P7 libc 落地）：`ret<0 → errno=-ret, return -1`。
+### 5.8.7 系统调用表 + 负 errno
+syscall 分发从 `switch` 改为查表（C99 指定初始化器），越界/未实现项返回 `-ENOSYS`。
+返回值统一**负 errno**（Linux 风格）：成功 `>=0`，失败为负值
+（`-EFAULT`/`-ENOSYS`/`-EBADF`/`-ENOMEM`/`-ECHILD`/`-ENOENT`）。
+用户侧约定：`ret<0 → errno=-ret, return -1`。
 
 ### 5.8.8 异常返回必须"寄存器全保真"
-`RESTORE_EL0/EL1` 除了恢复 31 个通用寄存器，还要用寄存器暂存 ELR/SPSR/sp_el0 写入
-系统寄存器。**旧实现用 `ldp x1,x2,[sp,#256]` 装 ELR/SPSR，把用户 x1/x2 覆盖成
-pc/pstate**——P5 用户代码经过真实函数调用（编译器把 x1/x2 当破坏）侥幸没事；
-P6 把 syscall 内联进用户程序后暴露。修复：用 x0/x1 写系统寄存器后，**最后**从栈
-重新载入用户 x0/x1。
+返回路径除了恢复 31 个通用寄存器，还要把 ELR（返回地址）、SPSR（返回时 PSTATE）、
+`sp_el0` 写回系统寄存器。**陷阱**：若用 `ldp x1,x2,[sp,...]` 之类把 ELR/SPSR
+从栈装入**用户寄存器**再写系统寄存器，会把用户 x1/x2 覆盖成 pc/pstate——用户代码若
+依赖这些寄存器（如系统调用内联进程序），返回后行为即错。
+正确做法：用临时寄存器写系统寄存器后，**最后**从栈重新载入用户相应寄存器。
 
 # 第 6 章 QEMU
 
@@ -1017,7 +981,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 - 各阶段预期输出见 8.4 验证清单；
 - 无输出/卡死的排查：加 `-d in_asm` 看反汇编，或 `-d int` 看中断，或 GDB 单步。
 
-## 6.4 QEMU 与真实硬件的差别（本项目适配点）
+## 6.4 QEMU 与真实硬件的差别
 1. **启动 EL 不同**：QEMU 可 EL1 或 EL2 启动，`boot.S` 兼容两种。
 2. **内存内容**：QEMU 冷启动 RAM 可能非零，所以 BSS 显式清零。
 3. **DTB**：QEMU 传的设备树在 RAM 中，且会被后续分配覆盖 → 必须先 `dtb_relocate`。
@@ -1190,7 +1154,7 @@ aarch64-elf-gdb kernel.elf
 | 上下文切换/调度 | 5.3 + `phase3/sched.S`、`proc.c` |
 | 进程/fork/exec/wait | 5.4 + `phase5/proc.c` |
 | 系统调用 ABI | 5.5 + `syscall.c`、`kernel.c` |
-| 用户态地基（缺页杀进程/初始栈/execve 传参/FPU/brk/copy_from_user/表分发/负 errno） | 5.8 + `phase6/*.c`、`phase6/*.S` |
+| 用户态地基（异常隔离/初始栈 ABI/execve 传参/FPU/brk/copy_from_user/负 errno） | 5.8 + `phase6` 各文件 |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
 | 编译链接 | 第 7 章 + `Makefile`、`linker.ld` |

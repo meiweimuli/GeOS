@@ -23,4 +23,4 @@
 ## 5. 文档
 
 - [ ] 5.1 撰写 `phase11.md`：差异表 + 锁/原子/多核启动/per-cpu rq/SGI/负载均衡/屏障每代码块逐行中文讲解 + Windows/macOS 运行命令（含 `-smp 2`）+ 真实 QEMU 输出。**硬指标验收（对照 AGENTS.md，全部满足才可勾选）**：① 用 `diff -rq phase10/ phase11/`（排除 kernel.bin 与构建产物）列出本 phase 新增/修改文件清单；② 统计 phase11.md 中讲解代码块数（` ```c `/` ```.S ` 围栏数）≥ 清单文件数；③ 清单中每个文件在 phase11.md 都有对应讲解代码块（逐一对照）；④ 每个讲解为中文逐行注释，解释"做什么/为什么"，非复述代码；⑤ `make && qemu` 实测输出与文档记录一致。
-- [ ] 5.2 更新 `KNOWLEDGE.md`：新增"多核（SMP）"章节（ldxr/stxr 自旋锁与原子、DTB spin-table 启动、per-cpu 数据与就绪队列、SGI/IPI、负载均衡、屏障实战），并登记进第 9 章阅读路线表；验证：知识文档与 phase11 代码一致。
+- [ ] 5.2 更新 `KNOWLEDGE.md`（通用知识定位：写机制原理，不写 GeOS 实现细节——实现讲解归 phase11.md）：新增"多核（SMP）"词条（ldxr/stxr 原子与自旋锁原理、多核启动方式（spin-table/PSCI）、per-cpu 数据、SGI/IPI、负载均衡、内存屏障——原理层），标注 `file:line` 回查源码；登记进第 9 章阅读路线表；验证：词条为原理层通用知识，file:line 回查成立。
