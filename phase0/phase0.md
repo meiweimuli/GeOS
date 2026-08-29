@@ -9,7 +9,7 @@
 
 | 维度 | basics | phase0（本阶段） | 原因 |
 |------|--------|-------------------|------|
-| 栈 | 无预留，`mov sp,_start` 指向 `0x40000000`，向下踩 MMIO | `.bss` 末尾预留 64KB，`sp=stack_top`，变量在前栈在后，溢出撞变量区可观察 | 安全、可调试 |
+| 栈 | 无预留，`mov sp,_start` 指向 `0x40080000`，向下踩低地址 | `.bss` 末尾预留 64KB，`sp=stack_top`，变量在前栈在后，溢出撞变量区可观察 | 安全、可调试 |
 | BSS 清零 | 无，依赖 QEMU 上电清零 | `boot.S` 显式 `__bss_start→__bss_end` 逐 8 字节清零 | 不靠运气，符合 C 规范 |
 | EL 降权 | 无 | `boot.S` `CurrentEL`→`HCR_EL2.RW=1`→`ELR/SPSR`→`eret` 降至 EL1 | 适配 QEMU EL2/EL1 启动 |
 | 异常向量 | 无 | 16 入口 2KB 对齐，`VBAR_EL1` 安装，`type` 每入口 `mov x1,#n` | 崩溃可诊断 |
@@ -58,7 +58,7 @@ mrs  x0, CurrentEL
 cmp  x0, #0x8
 b.eq drop_to_el1
 ```
-`CurrentEL[3:2]=0x4(EL1)/0x8(EL2)`，QEMU 两种启动级别都要处理；`HCR_EL2=0, ELR_EL2=el1_setup, SPSR_EL2=0x5(EL1h), eret`。
+`CurrentEL[3:2]=0x4(EL1)/0x8(EL2)`，QEMU 两种启动级别都要处理；`HCR_EL2.RW=1, ELR_EL2=el1_setup, SPSR_EL2=0x5(EL1h), eret`。
 
 ### 2.3 BSS 清零（本阶段新增）
 ```asm
@@ -122,7 +122,8 @@ aarch64-elf-as boot.S -o boot.o
 aarch64-elf-as vectors.S -o vectors.o
 aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
 aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o kernel.o -lgcc
-qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.elf
+aarch64-elf-objcopy -O binary kernel.elf kernel.bin
+qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
 
 ### macOS / Linux
@@ -131,14 +132,15 @@ aarch64-elf-as boot.S -o boot.o
 aarch64-elf-as vectors.S -o vectors.o
 aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
 aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o kernel.o -lgcc
-qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.elf
+aarch64-elf-objcopy -O binary kernel.elf kernel.bin
+qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 # 后台定时结束（macOS 无 timeout）
-qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.elf &
+qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin &
 QPID=$!; sleep 3; kill $QPID
 ```
 
 * `LOAD segment with RWX` 警告可忽略（未开 MMU）。
-* 实际 QEMU 输出（非虚构）：
+* 实际 QEMU 输出（非虚构，`kernel.bin` @ `0x40080000`）：
 ```
 Hello ARM64 Bare-Metal!
 GeOS Phase 0: exception vectors + kprintf ready.
@@ -148,14 +150,14 @@ About to trigger an undefined instruction...
 type = 4 (vector slot)
 ESR  = 0x2000000  EC=0x0 (Unknown) ISS=0x0
 FAR  = 0x0
-PC   = 0x40001754
-SP   = 0x40011c70
+PC   = 0x40081754
+SP   = 0x40091c70
 PSTATE = 0x800003c5
-x0=0x40001add x1=0x90 x2=0x0 x3=0x0
+x0=0x40081add x1=0x90 x2=0x0 x3=0x0
 ...
 System halted.
 ```
-`type=4` 即 `0x200` 的 `EL1/SP_EL1 同步异常`，`EC=0x0 Unknown` 对应 `udf #0` 的未定义指令，`PC` 指向该指令地址，`SP` 落在 `stack_top` 附近的 RAM 内，验证栈与向量表均正确。
+`type=4` 即 `0x200` 的 `EL1/SP_EL1 同步异常`，`EC=0x0 Unknown` 对应 `udf #0`，`PC` 指向该指令地址（`0x40080000` 基址 + 偏移），`SP` 落在 `stack_top` 附近，验证栈与向量表均正确。
 
 ---
 

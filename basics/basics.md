@@ -46,8 +46,8 @@ core_zero:
 ```
 
 - C 语言调用函数、存局部变量都要用**栈（stack）**。ARM64 的栈**向下生长**（高地址 → 低地址），所以 `sp`（栈指针）必须指向一段可用的高地址内存。
-- 这里把 `sp` 设成了 `_start` 的地址，也就是 `0x40000000`（QEMU `virt` 的 RAM 起点）。
-- **隐患**：栈向下长，就会长进 `0x40000000` **以下**的地址。而 QEMU `virt` 的 RAM 正好从 `0x40000000` 开始，其下方是**设备 MMIO 区**（不是普通内存）。于是栈一旦用到深处，就会写进设备寄存器，导致 fault 或诡异崩溃。
+- 这里把 `sp` 设成了 `_start` 的地址，也就是 `0x40080000`（QEMU `virt` 裸二进制的加载地址，RAM 起点 + 512KB）。
+- **隐患**：栈向下长，就会长进 `0x40080000` **以下**的地址。虽然 `0x40000000-0x40080000` 仍在 RAM 内，但会覆盖镜像自身或后续被搬运的 DTB，且未预留空间极易溢出。更早版本 `0x40000000` 则会直接写进设备 MMIO 区。
 - 这也是 Phase 0 把它改成"指向 RAM 内部预留的 `stack_top`"的原因。
 
 ### 1.3 跳入 C
@@ -106,7 +106,7 @@ void uart_print(const char *str) {
 ## 3. `linker.ld` — 内存布局的"施工图纸"
 
 ```ld
-. = 0x40000000;
+. = 0x40080000;
 .text : {
     *(.text.boot)
     *(.text)
@@ -114,8 +114,8 @@ void uart_print(const char *str) {
 ```
 
 - 编译器产出一堆零散机器码，链接脚本决定它们摆在物理内存的什么位置。
-- `. = 0x40000000` 告诉链接器："假设代码从 RAM 起点开始"。
-- `*(.text.boot)` 强制把 `boot.S` 的启动代码放在**文件最前面**。因为 QEMU 启动后直接把 CPU 指向 `0x40000000`（镜像首字节），那里必须是 `_start`，否则就崩。
+- `. = 0x40080000` 告诉链接器："假设代码从 RAM 起点 + 512KB（QEMU `virt` 裸二进制约定）开始"。QEMU `-kernel kernel.bin` 会把扁平二进制放到该地址。
+- `*(.text.boot)` 强制把 `boot.S` 的启动代码放在**文件最前面**。因为 QEMU 启动后直接把 CPU 指向 `0x40080000`（镜像首字节），那里必须是 `_start`，否则就崩。
 - `.rodata` / `.data` / `.bss` 依次是只读数据、已初始化数据、未初始化数据。这里 `.bss` 没预留栈（对比 Phase 0 的版本），再次印证栈是用 `.bss` 之外另留的。
 
 ---
@@ -140,17 +140,19 @@ aarch64-elf-as boot.S -o boot.o
 # 2) 编译 C 主程序（独立环境，不依赖系统库）
 aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra
 
-# 3) 链接成内核镜像 kernel.elf（使用本文件夹的 linker.ld）
+# 3) 链接成内核镜像 kernel.elf，再剥为扁平二进制 kernel.bin
 aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o kernel.o -lgcc
+aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 
 # 4) 在 QEMU virt 上运行，-nographic 把串口输出重定向到当前终端
-qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.elf
+qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
+# 或 make qemu
 ```
 
 - 第 3 步链接时若有 `LOAD segment with RWX permissions` 警告，**可忽略**——本阶段还没开 MMU / 页表权限，不影响运行。
 - macOS 上没有 `timeout` 命令：想让 QEMU 自动退出，可用后台运行后手动结束，例如：
   ```bash
-  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.elf &
+  qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin &
   QPID=$!; sleep 3; kill $QPID
   ```
   正常运行时直接 `Ctrl+A` 然后按 `x` 可退出 QEMU。

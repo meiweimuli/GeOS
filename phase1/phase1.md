@@ -9,7 +9,6 @@
 
 | 维度 | phase0 | phase1（本阶段） | 原因 |
 |------|--------|-------------------|------|
-| 加载方式 | `kernel.elf` 0x40000000 | `kernel.bin` 0x40080000（`objcopy -O binary`） | 扁平二进制，QEMU virt 约定 |
 | 启动参数 | 无 | `boot.S` 保存 `x0(DTB)→x20→kernel_main(dtb_paddr)` | 发现内存 |
 | 驱动拆分 | `uart/kprintf` 在 `kernel.c` 内 | 独立 `uart.h/c` `kprintf.h/c` 模块 | 可读性与复用 |
 | 新增 DTB | 无 | `dtb.h/c` 解析 `/memory/reg` + `dtb_relocate` 2MB 安全区 | 动态发现 RAM |
@@ -19,11 +18,10 @@
 
 ---
 
-## 1. 为什么改用 .bin
+## 1. 关于 .bin（全阶段统一）
 
-* `kernel.elf` 是 ELF，QEMU 按头加载到 `0x40000000`。
-* `kernel.bin` 是 `objcopy -O binary` 剥头后的扁平二进制，QEMU virt 的 `-kernel` 会当作 Linux Image 放到 **`0x40080000`**（RAM+512KB），故 `linker.ld` 基址同步改为 `0x40080000`，否则 `VBAR/stack` 绝对地址错乱。
-* 额外收获：QEMU 把 DTB 物理地址放进 `x0` 传入内核（Linux 约定），本阶段正好使用。
+* 全阶段已统一为 `kernel.bin`（`objcopy -O binary` 扁平二进制），QEMU `virt` 的 `-kernel` 会将其作为 Linux Image 加载到 **`0x40080000`**（RAM 起点 + 512KB），`linker.ld` 基址 `0x40080000` 与之对应（`basics/phase0` 已同步改为 bin）。
+* QEMU 按 Linux 启动约定把 DTB 物理地址放进 `x0` 传入内核，本阶段正好使用该参数发现内存。
 
 ---
 
