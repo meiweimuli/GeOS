@@ -928,6 +928,67 @@ irq_enable();    // msr daifclr,#2
 | 文件/设备 | 无 | VFS/驱动模型 |
 | 中断 | 单一处理器、无嵌套 | 多核、可重入、bottom-half |
 
+## 5.8 用户态地基（phase6）
+
+P6 让"用 gcc 编译的真 C 程序"跑起来。以下是本阶段沉淀的八个机制。
+
+### 5.8.1 缺页 → 杀进程（不是死机）
+用户态同步 abort（ESR EC=0x20/0x21/0x24/0x25 且 SPSR.M 为 EL0）不再 `while(1)`，
+而是打印 `PID/PC/FAR/EC` → 置 ZOMBIE + 孤儿收养 → `reap_task` 回收 kstack/pg_dir/fp_ctx
+→ `schedule()` 切走。**这是 P10 COW/demand paging 的同一入口**：届时在此加"能否解决
+缺页"的分支（能就服务，不能才杀）。判定来自 `SPSR_EL1.M[3:2]==0`（EL0t）。
+内核 fault（M 为 EL1）仍打印 + 停机，保持 P5 行为。
+
+### 5.8.2 ABI 初始栈布局（AAPCS64 / ELF 约定）
+`build_user_stack` 在用户栈页（0x410000 向下）从高到低放：
+```
+字符串区（argv/envp 的字符本体）
+auxv: AT_NULL（8 字节 0）
+envp[] + NULL 结尾
+argv[] + NULL 结尾
+argc
+↑ 初始 sp（16 字节对齐）
+```
+用户 `_start`：`x0=sp`、`argv=sp+8`、`argc=[sp]`，然后跳 C 的 `main(argc,argv)`。
+注意字符串在**高地址**、指针数组在**低地址**；sp 必须 16 字节对齐（AAPCS64）。
+
+### 5.8.3 execve 传参
+`sys_execve(path, argv, envp)`：先把用户 argv/envp 逐项 `copy_from_user` 进内核缓冲，
+再用 `build_user_stack` 构造新栈，重设 `regs->pc/sp`。**先拷参数、再丢旧镜像、最后加载**
+——坏指针（`-EFAULT`）或未知程序（`-ENOENT`）不会破坏旧现场。path 目前是"嵌入程序名"
+（查 prog_hello/crash/float 表），P8 接 VFS 后改为按路径打开。
+
+### 5.8.4 CPACR_EL1 / FPU
+`CPACR_EL1.FPEN=11`（bit20/21）放行 EL0/EL1 浮点。`struct fp_context`
+（q0-q31 + fpcr + fpsr，一页/线程）挂 `task_struct.fp_ctx`，`cpu_switch_to` 里
+eager 保存/恢复（首次切入 `ret_from_fork` 也恢复）。**关键前提**：内核编译带
+`-mgeneral-regs-only` 永不碰 FP，所以切走时的 FP 寄存器就是纯用户状态。
+进阶（lazy）：首次用 FP 再 trap 保存，省内存但需"首用陷阱"分发。
+
+### 5.8.5 brk 堆
+`task` 增 `brk_start/brk`。`SYS_BRK(addr)`：`addr==0` 查询；增长按页 `map_page`
+（EL0 RW）；收缩 `free_page`+清 PTE；低于堆底拒绝。fork 继承 `brk_start/brk` 与全部
+用户页（代码/栈/堆），exec 重置堆。最小记录，不建 VMA（P10+ 再说）。
+
+### 5.8.6 copy_from_user / copy_to_user
+逐页下钻当前进程页表：必须映射为 4KB 页且 AP=01（EL0 RW），否则返回 `-EFAULT`。
+校验通过后才逐字节拷贝——内核（EL1）访问 EL0 页不受 AP 限制，故不会 fault。
+设计取舍：真实 Linux 用"异常表 fixup"（访问时捕获 fault 修正），本项目用范围预校验，
+教学直观，且 P10 引入 COW 时只需更新这一个函数。
+
+### 5.8.7 sys_call_table + 负 errno
+分发从 `switch` 改为查 `static const syscall_fn sys_call_table[]`（C99 指定初始化器），
+越界/未实现项 → `-ENOSYS`。返回值统一负 errno（Linux 风格）：成功 `>=0`（write 返回
+字节数），失败为负值（`-EFAULT`/`-ENOSYS`/`-EBADF`/`-ENOMEM`/`-ECHILD`/`-ENOENT`）。
+用户侧约定（P7 libc 落地）：`ret<0 → errno=-ret, return -1`。
+
+### 5.8.8 异常返回必须"寄存器全保真"
+`RESTORE_EL0/EL1` 除了恢复 31 个通用寄存器，还要用寄存器暂存 ELR/SPSR/sp_el0 写入
+系统寄存器。**旧实现用 `ldp x1,x2,[sp,#256]` 装 ELR/SPSR，把用户 x1/x2 覆盖成
+pc/pstate**——P5 用户代码经过真实函数调用（编译器把 x1/x2 当破坏）侥幸没事；
+P6 把 syscall 内联进用户程序后暴露。修复：用 x0/x1 写系统寄存器后，**最后**从栈
+重新载入用户 x0/x1。
+
 # 第 6 章 QEMU
 
 ## 6.1 常用命令
@@ -1129,6 +1190,7 @@ aarch64-elf-gdb kernel.elf
 | 上下文切换/调度 | 5.3 + `phase3/sched.S`、`proc.c` |
 | 进程/fork/exec/wait | 5.4 + `phase5/proc.c` |
 | 系统调用 ABI | 5.5 + `syscall.c`、`kernel.c` |
+| 用户态地基（缺页杀进程/初始栈/execve 传参/FPU/brk/copy_from_user/表分发/负 errno） | 5.8 + `phase6/*.c`、`phase6/*.S` |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
 | 编译链接 | 第 7 章 + `Makefile`、`linker.ld` |

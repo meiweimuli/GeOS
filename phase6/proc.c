@@ -1,0 +1,430 @@
+    /* proc.c — 进程管理（fork/execve/wait + 用户态地基：杀进程/brk/FP 现场） */
+#include "proc.h"
+#include "mm.h"
+#include "pt_regs.h"
+#include "kprintf.h"
+#include "elf.h"
+#include "user_elf.h"
+#include "irq.h"
+#include "syscall.h"
+
+#define MAX_TASKS 8
+static struct task_struct tasks[MAX_TASKS];
+struct task_struct *current = 0;
+static int next_tid = 1;
+
+extern void thread_start(void);
+extern void ret_from_fork(void);
+void thread_entry_wrapper(void (*fn)(void));
+extern unsigned long *create_user_pgdir(void);
+extern void map_page(unsigned long *pg_dir, unsigned long vaddr, unsigned long paddr, unsigned long flags);
+
+    /* 编译期校验：fp_ctx 在 task_struct 中的偏移必须等于 sched.S 里写死的 160。
+      若结构体字段顺序变化导致偏移改变，这里会编译失败，提醒同步改 sched.S。 */
+typedef char fp_ctx_offset_ok[
+    ((unsigned long)__builtin_offsetof(struct task_struct, fp_ctx) == 160) ? 1 : -1];
+
+    /* 待回收的退出栈页链表：thread_exit 切走前记录，由下一位获得 CPU 者在切换完成后回收。
+      （Phase 6 中 kill_current_process 直接回收运行中栈，本链表为 kernel 线程路径保留） */
+static unsigned long zombie_stacks = 0;
+
+void reap_zombie_stack(void) {
+    while (zombie_stacks) {
+        unsigned long s = zombie_stacks;
+        zombie_stacks = *(unsigned long *)s;
+        free_page(s);
+    }
+}
+
+    /* 内核页表（供调度切换回内核线程时使用） */
+extern unsigned long pg_l0[512];
+static unsigned long *kernel_pgdir = 0;
+
+void proc_init(void) {
+    for (int i = 0; i < MAX_TASKS; i++) tasks[i].state = TASK_FREE;
+    tasks[0].state = TASK_RUNNING;
+    tasks[0].tid = 0;
+    tasks[0].parent_tid = -1;
+    tasks[0].kstack = 0;
+    tasks[0].pg_dir = 0;
+    tasks[0].fp_ctx = 0;
+    current = &tasks[0];
+    __asm__ volatile("mov %0, sp" : "=r"(tasks[0].cpu_context.sp));
+    kernel_pgdir = pg_l0;
+}
+
+    /* 内核线程（EL1，不使用 FP，fp_ctx=0） */
+int thread_create(void (*fn)(void)) {
+    int id = -1;
+    for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == TASK_FREE) { id = i; break; }
+    if (id < 0) return -1;
+    unsigned long kstack = alloc_page();
+    if (!kstack) return -1;
+    struct task_struct *t = &tasks[id];
+    t->tid = next_tid++; t->parent_tid = current->tid;
+    t->kstack = kstack; t->ustack = 0; t->pg_dir = 0;
+    t->fp_ctx = 0;
+    t->state = TASK_RUNNABLE;
+    unsigned long sp_top = kstack + 4096; sp_top &= ~15UL;
+    t->cpu_context.sp = sp_top;
+    t->cpu_context.pc = (unsigned long)thread_start;
+    t->cpu_context.x19 = (unsigned long)fn;
+    return t->tid;
+}
+
+    /* 字符串比较（不依赖 libc，供 execve 按名字查嵌入镜像） */
+static int str_eq(const char *a, const char *b) {
+    while (*a && *b) { if (*a != *b) return 0; a++; b++; }
+    return *a == *b;
+}
+
+    /* 从嵌入的 ELF 程序数组中按名字找到镜像（path 占位，P8 接 VFS 前的唯一来源） */
+static const unsigned char *find_prog(const char *name, unsigned int *len_out) {
+    if (!name || str_eq(name, "hello-args")) { *len_out = prog_hello_len; return prog_hello; }
+    if (str_eq(name, "crash"))    { *len_out = prog_crash_len; return prog_crash; }
+    if (str_eq(name, "float"))    { *len_out = prog_float_len; return prog_float; }
+    return 0;
+}
+
+    /* 用户线程（EL0，带独立页表、用户栈与 FP 现场）：
+      prog 为嵌入的 ELF 镜像，argv 为内核侧参数字符串数组（构造进初始用户栈） */
+int thread_create_user(const unsigned char *prog, unsigned int prog_len,
+                       const char **argv) {
+    (void)prog_len;
+    int id = -1;
+    for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == TASK_FREE) { id = i; break; }
+    if (id < 0) return -1;
+    unsigned long kstack = alloc_page();
+    unsigned long ustack = alloc_page();
+    unsigned long fp = alloc_page();          /* 浮点上下文页（4KB/线程） */
+    unsigned long *pgdir = create_user_pgdir();
+    if (!kstack || !ustack || !fp || !pgdir) {
+        if (kstack) free_page(kstack);
+        if (ustack) free_page(ustack);
+        if (fp) free_page(fp);
+        if (pgdir) free_user_pgdir(pgdir);
+        return -1;
+    }
+    /* 映射用户栈页到 0x410000（EL0 RW），栈内容稍后由 build_user_stack 写入 */
+    map_page(pgdir, USER_STACK_BASE, ustack, PTE_USER_RW);
+
+    /* 加载程序镜像（ELF 按 PT_LOAD 逐页映射到 0x400000 起） */
+    unsigned long entry = 0;
+    if (elf_load(pgdir, prog, &entry) != 0 || !entry) {
+        free_page(kstack); free_page(ustack); free_page(fp);
+        free_user_pgdir(pgdir);
+        return -1;
+    }
+
+    /* 按 AAPCS64 构造初始用户栈，得到 16 字节对齐的初始 sp */
+    unsigned long sp = build_user_stack(pgdir, argv, 0);
+    if (!sp) {
+        free_page(kstack); free_page(ustack); free_page(fp);
+        free_user_pgdir(pgdir);
+        return -1;
+    }
+
+    struct task_struct *t = &tasks[id];
+    t->tid = next_tid++; t->parent_tid = current->tid;
+    t->kstack = kstack; t->ustack = ustack; t->pg_dir = pgdir;
+    t->brk_start = USER_HEAP_BASE; t->brk = USER_HEAP_BASE;  /* 堆从 0x420000 起 */
+    t->fp_ctx = fp;                    /* 新线程 FP 现场默认清零（fpcr/fpsr 亦为 0） */
+    t->state = TASK_RUNNABLE;
+    struct pt_regs *regs = (struct pt_regs *)(kstack + 4096 - sizeof(struct pt_regs));
+    for (int i = 0; i < 31; i++) regs->x[i] = 0;
+    regs->sp = sp;                     /* 用户 _start 从 sp 读 argc */
+    regs->pc = entry;                  /* 程序入口 */
+    regs->pstate = 0;                  /* EL0t */
+    t->cpu_context.sp = (unsigned long)regs;
+    t->cpu_context.pc = (unsigned long)ret_from_fork;
+    return t->tid;
+}
+
+void thread_entry_wrapper(void (*fn)(void)) { fn(); thread_exit(); }
+
+    /* 把进程置为 ZOMBIE 并把其子进程收养给 PID 1（孤儿收养）。
+      线程退出（thread_exit）与用户 fault 杀进程（kill_current_process）共用。 */
+static void exit_process(struct task_struct *t, int code) {
+    t->exit_code = code;
+    t->state = TASK_ZOMBIE;
+    for (int i = 0; i < MAX_TASKS; i++)
+        if (tasks[i].parent_tid == t->tid) tasks[i].parent_tid = 1;
+}
+
+    /* 共享回收辅助：释放 task 的 kstack/pg_dir/fp_ctx 并把槽位置为 FREE。
+      sys_wait 收割 ZOMBIE 子进程、kill_current_process 立即回收被杀进程都走这里。 */
+void reap_task(struct task_struct *t) {
+    if (t->kstack) free_page(t->kstack);
+    if (t->pg_dir) free_user_pgdir(t->pg_dir);
+    if (t->fp_ctx) free_page(t->fp_ctx);
+    t->kstack = 0; t->pg_dir = 0; t->fp_ctx = 0;
+    t->state = TASK_FREE;
+}
+
+void thread_exit(void) {
+    exit_process(current, current->exit_code);
+    /* 资源由父进程 sys_wait 通过 reap_task 收割，此处仅切走（不会 free 正在运行的栈） */
+    irq_disable();
+    schedule();
+    while (1) {}
+}
+
+    /* 用户态同步 fault 的杀进程入口：
+      打印 PID/PC/FAR/EC → 置 ZOMBIE+收养孤儿 → 立即回收资源 → 调度走。
+      回收的是"当前正在运行"的栈，分析过是安全的：schedule→cpu_switch_to
+      只读写静态 tasks[] 数组与目标栈，切走后本进程不再返回，旧栈不再被触碰。 */
+void kill_current_process(struct pt_regs *regs, unsigned long ec, unsigned long far) {
+    kprintf("!!! User fault PID=%d PC=0x%x FAR=0x%x EC=0x%x !!!\n",
+            current->tid, (int)regs->pc, (int)far, (int)ec);
+    kprintf("!!! killing process %d, kernel keeps running\n", current->tid);
+    exit_process(current, 128 + 11);   /* 教学：以"128+信号"风格模拟 SIGSEGV 死亡 */
+    reap_task(current);
+    irq_disable();
+    schedule();
+    while (1) {}
+}
+
+    /* 复制父进程的所有用户 4KB 页（代码/栈/堆）到子页表，失败返回 -1。
+      只遍历 L1[0] 私有低半的 L2→L3，内核高半（L1[1]）共享、不复制。 */
+static int copy_user_pages(unsigned long *dst_pgdir) {
+    unsigned long l0e = current->pg_dir[0];
+    if ((l0e & 3) != 3) return 0;
+    unsigned long *l1 = (unsigned long *)(l0e & ~0xFFFUL);
+    unsigned long l1e = l1[0];
+    if ((l1e & 3) != 3) return 0;
+    unsigned long *l2 = (unsigned long *)(l1e & ~0xFFFUL);
+    for (int l2i = 0; l2i < 512; l2i++) {
+        if ((l2[l2i] & 3) != 3) continue;      /* 只处理 L3 表描述符 */
+        unsigned long *l3 = (unsigned long *)(l2[l2i] & ~0xFFFUL);
+        for (int l3i = 0; l3i < 512; l3i++) {
+            if ((l3[l3i] & 3) != 3) continue;  /* 未映射页跳过 */
+            unsigned long src = l3[l3i] & ~0xFFFUL;
+            unsigned long dst = alloc_page();
+            if (!dst) return -1;               /* 失败由调用方整体回滚 */
+            for (int k = 0; k < PAGE_SIZE; k++)
+                ((volatile char *)dst)[k] = ((volatile char *)src)[k];
+            unsigned long vaddr = ((unsigned long)l2i << 21) | ((unsigned long)l3i << 12);
+            map_page(dst_pgdir, vaddr, dst, PTE_USER_RW);
+        }
+    }
+    return 0;
+}
+
+int sys_fork(struct pt_regs *regs) {
+    int id = -1;
+    for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == TASK_FREE) { id = i; break; }
+    if (id < 0) return -1;
+    unsigned long kstack = alloc_page();
+    unsigned long fp = alloc_page();
+    unsigned long *pgdir = create_user_pgdir();
+    if (!kstack || !fp || !pgdir) {
+        if (kstack) free_page(kstack);
+        if (fp) free_page(fp);
+        if (pgdir) free_user_pgdir(pgdir);
+        return -1;
+    }
+
+    /* 复制父进程全部用户页；失败则整体回滚（free_user_pgdir 会连带释放已复制页） */
+    if (copy_user_pages(pgdir) != 0) {
+        free_page(kstack);
+        free_page(fp);
+        free_user_pgdir(pgdir);
+        return -1;
+    }
+
+    /* 复制父进程 FP 现场到子进程的 FP 页 */
+    if (current->fp_ctx)
+        for (int i = 0; i < (int)(sizeof(struct fp_context) / 8); i++)
+            ((volatile unsigned long *)fp)[i] = ((volatile unsigned long *)current->fp_ctx)[i];
+
+    struct task_struct *t = &tasks[id];
+    t->tid = next_tid++; t->parent_tid = current->tid;
+    t->kstack = kstack; t->ustack = 0;  /* 栈页已在 pgdir 的 L3 中，free_user_pgdir 统一回收 */
+    t->pg_dir = pgdir;
+    t->brk_start = current->brk_start;  /* 子进程继承父进程的堆区间 */
+    t->brk = current->brk;
+    t->fp_ctx = fp;
+    t->state = TASK_RUNNABLE;
+    /* 复制 trapframe：regs 即当前陷入内核时保存的现场，作为父现场 */
+    struct pt_regs *parent_regs = regs;
+    struct pt_regs *child_regs = (struct pt_regs *)(kstack + 4096 - sizeof(struct pt_regs));
+    for (int i = 0; i < (int)(sizeof(struct pt_regs) / 8); i++)
+        ((volatile unsigned long *)child_regs)[i] = ((volatile unsigned long *)parent_regs)[i];
+    child_regs->x[0] = 0;  /* 子进程 fork 返回 0 */
+    t->cpu_context.sp = (unsigned long)child_regs;
+    t->cpu_context.pc = (unsigned long)ret_from_fork;
+    return t->tid;
+}
+
+    /* 从用户空间拷贝一串 NUL 结尾字符串到内核缓冲（逐页校验，最多 max 字节含 NUL）。
+      用于 execve 的 path/argv/envp 拷贝；坏指针返回 -EFAULT。 */
+static int strncpy_from_user(char *dst, const char *usr, unsigned long max) {
+    unsigned long copied = 0;
+    while (copied < max) {
+        unsigned long page_end = (((unsigned long)usr + copied) & ~0xFFFUL) + PAGE_SIZE;
+        unsigned long avail = page_end - ((unsigned long)usr + copied);
+        unsigned long n = avail < (max - copied) ? avail : (max - copied);
+        if (copy_from_user(dst + copied, usr + copied, n) < 0) return -EFAULT;
+        for (unsigned long i = 0; i < n; i++)
+            if (dst[copied + i] == '\0') return (int)(copied + i);
+        copied += n;
+    }
+    dst[max - 1] = '\0';  /* 超长截断 */
+    return (int)(max - 1);
+}
+
+#define MAX_ARGV 16      /* 单个 execve 最多参数数 */
+#define MAX_ARG_LEN 64   /* 单个参数字符串最长字节 */
+
+static char kargv_buf[MAX_ARGV][MAX_ARG_LEN];  /* argv 字符串的内核缓冲 */
+static const char *kargv[MAX_ARGV + 1];        /* 内核侧 argv 指针数组 */
+static char kenvp_buf[MAX_ARGV][MAX_ARG_LEN];  /* envp 字符串的内核缓冲 */
+static const char *kenvp[MAX_ARGV + 1];        /* 内核侧 envp 指针数组 */
+
+    /* 逐项把用户空间 argv/envp 数组拷入内核缓冲。返回 -EFAULT 表示坏指针。
+      argv=0/envp=0 视为空数组。 */
+static int copy_argv_envp(const char **argv, const char **envp) {
+    int argc = 0, envc = 0;
+    if (argv) {
+        for (int i = 0; i < MAX_ARGV; i++) {
+            unsigned long p;
+            if (copy_from_user(&p, (const void *)((unsigned long)argv + i * 8), 8) < 0)
+                return -EFAULT;
+            if (p == 0) break;               /* 数组结尾 NULL */
+            if (strncpy_from_user(kargv_buf[i], (const char *)p, MAX_ARG_LEN) < 0)
+                return -EFAULT;
+            kargv[i] = kargv_buf[i];
+            argc++;
+        }
+    }
+    kargv[argc] = 0;
+    if (envp) {
+        for (int i = 0; i < MAX_ARGV; i++) {
+            unsigned long p;
+            if (copy_from_user(&p, (const void *)((unsigned long)envp + i * 8), 8) < 0)
+                return -EFAULT;
+            if (p == 0) break;
+            if (strncpy_from_user(kenvp_buf[i], (const char *)p, MAX_ARG_LEN) < 0)
+                return -EFAULT;
+            kenvp[i] = kenvp_buf[i];
+            envc++;
+        }
+    }
+    kenvp[envc] = 0;
+    return 0;
+}
+
+    /* sys_execve：以新镜像替换当前进程，并把 argv/envp 传进新程序的初始栈。
+      path 目前是嵌入程序的名字（P8 接 VFS 前的占位来源）。
+      失败（-EFAULT/-ENOENT/-ENOMEM）时旧镜像尽量保持不破坏：
+      所有用户参数拷贝都在替换镜像之前完成。 */
+int sys_execve(struct pt_regs *regs, const char *path,
+               const char **argv, const char **envp) {
+    /* 1) 拷贝 path（用户字符串）到内核缓冲，用于查镜像 */
+    char pathbuf[32];
+    if (path) {
+        if (strncpy_from_user(pathbuf, path, sizeof(pathbuf)) < 0) return -EFAULT;
+    } else {
+        pathbuf[0] = '\0';
+    }
+    unsigned int new_len = 0;
+    const unsigned char *newprog = find_prog(pathbuf[0] ? pathbuf : 0, &new_len);
+    if (!newprog) return -ENOENT;      /* 未知程序名 */
+
+    /* 2) 拷贝 argv/envp 进内核缓冲（坏指针 → -EFAULT，此刻尚未动旧镜像） */
+    if (copy_argv_envp(argv, envp) < 0) return -EFAULT;
+
+    /* 3) 丢弃旧镜像：释放代码页（0x400000..0x410000）与旧 brk 堆页，保留用户栈页 */
+    free_range_pages(current->pg_dir, USER_CODE_BASE, USER_STACK_BASE);
+    if (current->brk > current->brk_start)
+        free_range_pages(current->pg_dir, current->brk_start, current->brk);
+    current->brk_start = USER_HEAP_BASE;  /* 新镜像从干净堆开始 */
+    current->brk = USER_HEAP_BASE;
+    /* 若栈页 PTE 被清（如首次加载），用 ustack 物理页重映射 */
+    if (!walk_user_pte(current->pg_dir, USER_STACK_BASE) && current->ustack)
+        map_page(current->pg_dir, USER_STACK_BASE, current->ustack, PTE_USER_RW);
+
+    /* 4) 加载新镜像到 0x400000 起 */
+    unsigned long entry = 0;
+    if (elf_load(current->pg_dir, newprog, &entry) != 0 || !entry) return -ENOMEM;
+
+    /* 5) 用新 argv/envp 构造初始栈，重设 pc/sp（经 syscall 返回路径 eret 进入新程序） */
+    unsigned long sp = build_user_stack(current->pg_dir, kargv, kenvp);
+    if (!sp) return -ENOMEM;
+    regs->pc = entry;
+    regs->sp = sp;
+    regs->pstate = 0;
+    __asm__ volatile("tlbi vmalle1; dsb sy; isb");  /* 刷新 TLB 让新页表生效 */
+    return 0;
+}
+
+    /* sys_wait：轮询等待任一子进程退出；status 经 copy_to_user 写回用户空间。
+      有子进程但都未退出则让出 CPU（schedule）等它们；无子进程返回 -ECHILD。 */
+int sys_wait(struct pt_regs *regs, int *status) {
+    (void)regs;
+    while (1) {
+        int found = 0;
+        for (int i = 0; i < MAX_TASKS; i++) if (tasks[i].parent_tid == current->tid) {
+            found = 1;
+            if (tasks[i].state == TASK_ZOMBIE) {
+                if (status && copy_to_user(status, &tasks[i].exit_code, sizeof(int)) < 0)
+                    return -EFAULT;
+                int tid = tasks[i].tid;
+                reap_task(&tasks[i]);   /* 回收子进程资源 */
+                return tid;
+            }
+        }
+        if (!found) return -ECHILD;
+        schedule();                     /* 有子进程但未退出，让出 CPU 等它 */
+    }
+}
+
+int sys_exit(int code) {
+    current->exit_code = code;
+    thread_exit();
+    return 0;   /* 不会返回 */
+}
+
+    /* sys_brk：调整程序断点。addr==0 返回当前断点（查询）；否则增长按页映射、
+      收缩按页释放，返回新断点。越界（低于堆底）保持原断点不变。 */
+long sys_brk(unsigned long addr) {
+    if (addr == 0) return current->brk;
+    if (addr < current->brk_start) return current->brk;
+    unsigned long old_end = (current->brk + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    unsigned long new_end = (addr + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (new_end > old_end) {
+        for (unsigned long v = old_end; v < new_end; v += PAGE_SIZE) {
+            unsigned long p = alloc_page();
+            if (!p) return -ENOMEM;
+            map_page(current->pg_dir, v, p, PTE_USER_RW);
+        }
+    } else if (new_end < old_end) {
+        free_range_pages(current->pg_dir, new_end, old_end);
+    }
+    current->brk = addr;
+    return current->brk;
+}
+
+void schedule(void) {
+    int cur = current - tasks;
+    int nxt = -1;
+    for (int i = 1; i < MAX_TASKS; i++) {
+        int idx = (cur + i) % MAX_TASKS;
+        if (tasks[idx].state == TASK_RUNNABLE) { nxt = idx; break; }
+    }
+    if (nxt < 0) return;
+    struct task_struct *prev = current;
+    struct task_struct *next = &tasks[nxt];
+    next->state = TASK_RUNNING;
+    if (prev->state == TASK_RUNNING) prev->state = TASK_RUNNABLE;
+    current = next;
+    /* 切换页表 */
+    if (next->pg_dir) {
+        __asm__ volatile("msr ttbr0_el1, %0; isb" :: "r"(next->pg_dir));
+        __asm__ volatile("tlbi vmalle1; dsb sy; isb");
+    } else {
+        __asm__ volatile("msr ttbr0_el1, %0; isb" :: "r"(kernel_pgdir));
+        __asm__ volatile("tlbi vmalle1; dsb sy; isb");
+    }
+    cpu_switch_to(prev, next);
+}
