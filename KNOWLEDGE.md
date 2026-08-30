@@ -4,6 +4,9 @@
 > ARM64 架构（寄存器/指令/异常/MMU）、ELF、设备树、裸机 C 惯用法、操作系统原理、QEMU、编译与链接、调试。
 > 每个词条讲**通用机制原理**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 仅用于回查对照。
 > **不写 GeOS 具体实现**——逐行实现讲解见各 `phaseN.md`，阶段计划见 `openspec/changes/`。
+> **项目引用规范**：统一写 `phaseN/file[:line]`。跨多阶段演进的文件（`boot.S`、`mm.c`、`proc.c`、
+> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase5）**为准；仅当说明某特性
+> 首次引入的阶段时才用对应 phase（如 GIC 初始化 `phase2/gic.c`）。
 > 建议按 `basics` → `phase0` → … 顺序读源码，同时用本文档查词条。
 
 ---
@@ -39,13 +42,13 @@ AArch64 提供 **31 个 64 位通用寄存器 `x0`~`x30`**，加若干专用寄�
 - **返回值**：`x0`（32 位返回值用 `w0`，高 32 位未定义）。
 - **caller-saved（x0-x18）**：调用方在调函数**前**保存所需值，被调方可随意践踏。
 - **callee-saved（x19-x28、x29、x30、sp）**：被调方若使用，必须在入口保存、出口恢复，返回时保持原值。
-- 栈向下增长，**`sp` 必须 16 字节对齐**（任何时刻）；这是 `linker.ld` 里 `ALIGN(16)` 的原因。
+- 栈向下增长，**`sp` 必须 16 字节对齐**（任何时刻）；这是 `phase5/linker.ld` 里 `ALIGN(16)` 的原因。
 
 **推论**：上下文切换（`cpu_switch_to`）发生在"两个函数之间"，此时 x0-x18 的值
 调用方本就不指望跨函数存活，所以只需保存 callee-saved：x19-x28 + fp + sp + lr = 13 个 64 位。
 多保存反而是浪费；少保存则被切换的线程回来时寄存器被破坏。
 
-### 1.1.3 汇编调用 C 的参数实例（`boot.S:72-73`）
+### 1.1.3 汇编调用 C 的参数实例（`phase5/boot.S:72-73`）
 ```asm
 mov  x0, x20        ; 之前保存的 DTB 地址放入 x0 —— 这就是 kernel_main 的第一个参数
 bl   kernel_main    ; 调用 C 函数
@@ -57,21 +60,28 @@ C 端 `void kernel_main(unsigned long dtb)` 拿到的 `dtb` 就是 x0 的值。
 ### 1.2.1 PSTATE（处理器状态）
 `PSTATE` 是逻辑上的处理器状态视图（不是物理寄存器），由 `SPSR_<EL>` 保存/恢复：
 
-| 位 | 名称 | 含义 |
-|---|---|---|
-| `[31:28]` | N/Z/C/V | 条件标志：负数/零/进位/溢出（`cmp` 等运算设置） |
-| `[9]` | D | Debug mask |
-| `[8]` | A | SError mask（异步错误屏蔽） |
-| `[7]` | I | **IRQ 屏蔽位**——本项目开关中断就是动这一位 |
-| `[6]` | F | FIQ 屏蔽位 |
-| `[4]` | M[4] | `0`=AArch64 状态，`1`=AArch32 |
-| `[3:2]` | M[3:2] | **EL 号**：`00`=EL0，`01`=EL1，`10`=EL2，`11`=EL3 |
-| `[1:0]` | M[1:0] | SP 选择：`00`=ELt（用 SP_EL0），`01`=ELh（用 SP_EL1/SP_EL2） |
+| 位 | 名称 | 值含义 | 功能（不设/设错的后果） |
+|---|---|---|---|
+| `[31:28]` | N/Z/C/V | 条件标志：负数/零/进位/溢出 | `cmp`/`add` 等运算自动设置；条件分支（`b.eq`/`b.hs`）读它决定跳不跳。标志乱 → 分支全乱 |
+| `[9]` | D | Debug mask | 1=屏蔽 debug 异常（软件断点/单步）。调试器用，平时 0 |
+| `[8]` | A | SError mask | 1=屏蔽异步系统错误（外部总线/互连错误）。常置 1 防意外吞掉 |
+| `[7]` | I | IRQ mask | 1=**屏蔽普通中断**。本项目开关中断就是置/清这一位（`daifset/daifclr #2`） |
+| `[6]` | F | FIQ mask | 1=屏蔽快速中断（FIQ）。本项目不用 FIQ |
+| `[4]` | M[4] | 0=AArch64，1=AArch32 | 当前指令集。AArch64 内核必须为 0 |
+| `[3:2]` | M[3:2] | EL 号：00=EL0/01=EL1/10=EL2/11=EL3 | 当前运行级别。异常进高 EL、`eret` 回低 EL 都改它；`CurrentEL[3:2]` 可读 |
+| `[1:0]` | M[1:0] | 00=ELt（用 SP_EL0），01=ELh（用 SP_EL1/2） | SP 选择：ELh 用本 EL 专用 `SP_ELx`，ELt 用 `SP_EL0`。异常入口用哪个栈由它决定（见 1.3.3） |
+
+**DAIF 与中断**：D/A/I/F 四位各自对应一类异常源（debug/SError/IRQ/FIQ），
+"mask 位=1"意味着**该类型异常进入时被忽略**（进入异常时硬件还会自动再屏蔽同类）。
+本项目只开 IRQ，所以关中断 = `daifset #2`（I=1），开 = `daifclr #2`。
+
+**M 字段与 eret**：`eret` 从 `SPSR_<EL>` 恢复整个 PSTATE（含 M），所以"返回后到哪个 EL、
+用哪个 SP、开不开中断"全部由 SPSR 里的 M 字段 + DAIF 位决定（见 1.2.3 的 SPSR_EL2=0x5）。
 
 **读取当前 EL**：`mrs x0, CurrentEL`，`EL[3:2]` 编码为 0x4=EL1、0x8=EL2、0xC=EL3。
-`boot.S:25-27` 就是 `cmp x0,#0x8; b.eq drop_to_el1`。
+`phase5/boot.S:25-27` 就是 `cmp x0,#0x8; b.eq drop_to_el1`。
 
-**屏蔽/解屏蔽中断**（`irq.c:13-18`）：
+**屏蔽/解屏蔽中断**（`phase5/irq.c:13-18`）：
 ```asm
 msr daifclr, #2   ; 清 PSTATE.I（开 IRQ）  —— DAIF 作为别名寄存器
 msr daifset, #2   ; 置 PSTATE.I（关 IRQ）
@@ -84,41 +94,86 @@ msr daifset, #2   ; 置 PSTATE.I（关 IRQ）
 - `msr daifclr/daifset, #imm`：对 DAIF 的特例（立即数操作数）。
 - `msr SPSR_EL2, x1` 等：EL 后缀决定"从当前 EL 角度操作哪个副本"。
 
-### 1.2.3 项目用到的系统寄存器（含位布局）
-**启动/降级（`boot.S`）**
-| 寄存器 | 关键位 | 本项目值 | 作用 |
-|---|---|---|---|
-| `HCR_EL2` | bit31 `RW` | `1<<31` | EL1 使用 AArch64（0 则 AArch32） |
-| `CNTHCTL_EL2` | bit3 `EL1VCTEN`、bit4 `EL1VCEN` | `0x18` | 放行 EL1 读虚拟计数/写虚拟定时器，否则 trap 到 EL2 |
-| `CNTVOFF_EL2` | 64 位虚拟偏移 | `0` | CNTVCT = CNTPCT - 偏移 |
-| `ELR_EL2` | 64 位 | `el1_setup` 地址 | `eret` 后 PC 跳到这里 |
-| `SPSR_EL2` | M 字段 | `0x5` | 返回状态 = EL1h（M=0101：AArch64、EL1、用 SP_EL1），且不屏蔽 DAIF |
+### 1.2.3 系统寄存器字段功能详解
+讲解方式：**字段 → 值含义 → 功能/不设的后果**，让每个配置都能理解"为什么这么写"。
 
-**内存/MMU（`phase1/5 mm.c`）**
-| 寄存器 | 关键位 | 本项目值 | 作用 |
-|---|---|---|---|
-| `MAIR_EL1` | 8×8 位属性 | `0x04FF` | 见 1.4.3 |
-| `TCR_EL1` | 见 1.4.4 | 见 1.4.4 | 翻译配置 |
-| `TTBR0_EL1` | BADDR | `pg_l0` | EL0/低半地址空间基表 |
-| `TTBR1_EL1` | BADDR | `pg_l0`（phase1-5 恒为内核表；phase5 起仅 TTBR0 被各进程私有页表切换，TTBR1 不变） | 高半地址空间基表 |
-| `SCTLR_EL1` | bit0 M、bit2 C、bit12 I | `0x5` 或加缓存 | 开 MMU/数据缓存/指令缓存 |
-| `VBAR_EL1` | 2KB 对齐 | `exception_vectors` | 异常向量表基址 |
+**① 启动/降级相关（EL2 → EL1，`phase5/boot.S`）**
 
-**异常现场（`vectors.S`、`kernel.c`）**
-| 寄存器 | 含义 | 项目读取 |
+`HCR_EL2`（Hypervisor 配置寄存器）
+| 字段 | 本项目值 | 功能 |
 |---|---|---|
-| `ELR_EL1` | 异常发生时被中断指令的 PC | SAVE 存进 pt_regs.pc；RESTORE 写回后 `eret` |
-| `SPSR_EL1` | 异常发生时 PSTATE 的快照 | SAVE 存进 pt_regs.pstate |
-| `ESR_EL1` | 异常综合寄存器：`[31:26]`=EC、`[25]`=IL、`[24:0]`=ISS | `(esr>>26)&0x3F` 判 SVC |
-| `FAR_EL1` | 故障地址（abort 类异常） | 打印调试 |
-| `SP_EL0/SP_EL1` | 两级栈指针 | SAVE_EL0 读 `sp_el0` 存用户栈 |
+| bit31 `RW` | `1` | 决定 EL1 用 AArch64(1) 还是 AArch32(0)。**不设 → 降权后 EL1 变 32 位，64 位内核直接崩** |
+| 其余位 | `0` | 虚拟化相关（VM/TGE/TDZ…），单机不用 |
 
-**定时器（`timer.c`）**
-| 寄存器 | 含义 |
-|---|---|
-| `CNTFRQ_EL0` | 计数器频率（QEMU 62.5MHz） |
-| `CNTV_TVAL_EL0` | 虚拟定时器倒数计数（每周期减 1，到 0 触发中断） |
-| `CNTV_CTL_EL0` | bit0 使能；bit1 IMASK（屏蔽中断）；bit2 ISTATUS（只读，是否触发） |
+`CNTHCTL_EL2`（放行 EL1 访问虚拟定时器/计数器）
+| 字段 | 本项目值 | 功能 |
+|---|---|---|
+| bit3 `EL1VCTEN` | `1` | 放行 EL1 **读** `CNTVCT_EL0`；0=读到 trap 到 EL2 |
+| bit4 `EL1VCEN` | `1` | 放行 EL1 访问 `CNTV_CTL_EL0`/`CNTV_TVAL_EL0`；0=trap |
+| 合计 | `0x18` | 为什么：虚拟化下 timer 归 hypervisor 管、默认全 trap；QEMU 单机不用虚拟化 → 全放行。**不设 → EL1 里 `mrs/msr cntv_*` 全部异常，定时器不工作（Phase 2 经典坑）** |
+
+`CNTVOFF_EL2`：虚拟计数偏移。`CNTVCT_EL0 = CNTPCT_EL0 - CNTVOFF`。
+功能：让 guest 看到"被冻结/偏移"的时间（虚拟化语义）。单机设 `0` 即可。
+
+`ELR_EL2`：`eret` 时写入 PC 的目标地址（降权后继续执行的位置）。
+`SPSR_EL2`：`eret` 时写入 PSTATE 的目标状态。本项目值 `0x5` = `M[3:0]=0101`：
+AArch64 + EL1 + **SP_EL1（EL1h）** + DAIF 全开。
+功能：`eret` 是"原子恢复"——同时把 ELR→PC、SPSR→PSTATE，一次完成降级。
+
+**② 内存/MMU 相关（`phase5/mm.c`）**
+
+`MAIR_EL1`：8 个 8 位内存属性槽，见 1.4.3 详解。
+`TCR_EL1`：翻译配置，见 1.4.4 详解。
+
+`TTBR0_EL1` / `TTBR1_EL1`（Translation Table Base Register）
+| 字段 | 含义 | 功能 |
+|---|---|---|
+| `BADDR[47:12]` | 页表基址（4KB 对齐，低 12 位为 0） | 该地址空间第一级页表的物理地址 |
+| `[63:48]` | ASID（可选，宽度由 TCR.AS 决定） | 地址空间标识，TLB 用它区分进程，可避免切换进程时全刷 TLB |
+| bit1 `CnP` | common not private | 多核共享同一张页表时置 1，可省 TLB 刷（本项目不用） |
+功能：TTBR0 管低半地址（`T0SZ` 对应的 VA 范围）、TTBR1 管高半；地址高位符号是 0 还是 1
+决定走哪张表。**进程切换 = 换 TTBR0 + 刷 TLB**（本项目没配 ASID，所以每次 `tlbi` 全刷）。
+
+`SCTLR_EL1`（系统控制寄存器——总开关）
+| 字段 | 本项目值 | 功能 |
+|---|---|---|
+| bit0 `M` | `1` | **MMU 使能**。0=物理寻址（无翻译）；1=所有访存/取指都按页表翻译。**开 M 的瞬间起，下一个地址就必须能翻译，否则立刻 Data/Instr Abort**——所以它是"9 步顺序"的最后一步 |
+| bit2 `C` | `1` | 数据/统一缓存使能。0=缓存全 bypass（每次访存到内存，慢）；1=按 MAIR 的 Normal/Device 决定是否缓存 |
+| bit12 `I` | `1` | 指令缓存使能 |
+| bit1 `A` | `0` | 对齐检查。1=非对齐访问触发对齐异常；0=容忍（本项目不开，简化） |
+| 改法 | — | 写 `SCTLR` 后必须 `isb` 让改动立即生效 |
+
+`CPACR_EL1`（协处理器访问控制——FPU 的开关）
+| 字段 | 本项目值 | 功能 |
+|---|---|---|
+| bit21:20 `FPEN` | `11` | 放行 EL0/EL1 访问浮点/NEON。`00/01`=全部 trap；`10`=EL0 trap、EL1 放行；`11`=全放行。**不设 → 任何浮点指令触发 Undefined 异常（EC=0x00）**，编译器自动生成的 NEON 代码也会炸 |
+| 其余位 | `0` | `ZEN`(SVE)/`TTA`(trace trap) 等，本项目不用 |
+为什么内核要 `-mgeneral-regs-only`：保证内核代码永不碰 FP 寄存器，则"切走时的 FP 现场 = 纯用户状态"，切进程时才能安全保存/恢复（见 5.8.4）。
+
+`VBAR_EL1`：2KB 对齐的异常向量表基址。**不装 → 异常跳到 0（直接崩）**。
+
+**③ 异常现场相关（`phase5/vectors.S`、`phase5/kernel.c`）**
+`ELR_EL1`：异常发生时被中断指令的 PC（硬件自动写）。RESTORE 写回后 `eret` 恢复执行点。
+`SPSR_EL1`：异常发生时 PSTATE 的快照（硬件自动写）。RESTORE 写回后 `eret` 恢复状态。
+`ESR_EL1`（异常综合寄存器）
+| 字段 | 含义 | 功能 |
+|---|---|---|
+| `[31:26]` EC | 异常类 | 告诉软件"发生了什么"（SVC？Data Abort？未定义指令？）。**异常分发靠它**（见 1.3.4） |
+| `[25]` IL | 指令长度 | 1=AArch64 指令（恒 4 字节）；AArch32 下 0/1 区分 2/4 字节指令 |
+| `[24:0]` ISS | 原因子字段 | 随 EC 而异：Data Abort 含 DFSC（fault 等级）、读/写标志、FAR 有效性等。P10 缺页处理看它区分"读/写、是否缺页" |
+`FAR_EL1`：故障虚拟地址（abort 类异常由硬件写）。调试打印、P10 缺页服务都靠它。
+`SP_EL0`/`SP_EL1`：两级栈指针。异常入口切到目标 EL 的 `SP_ELx`（见 1.3.3）；用户进程的栈指针存在 `SP_EL0`（`SAVE_EL0` 里 `mrs sp_el0` 读取保存）。
+
+**④ 定时器相关（`phase2/timer.c`）**
+| 寄存器 | 字段 | 功能 |
+|---|---|---|
+| `CNTFRQ_EL0` | 全 64 位 | 计数器频率（QEMU virt 62.5MHz）。把 tick 数换算成秒/毫秒 |
+| `CNTV_TVAL_EL0` | 全 64 位 | 倒数比较器：写初值后每计数周期减 1，**到 0 触发定时器中断** |
+| `CNTV_CTL_EL0` | bit0 `ENABLE` | 1=使能倒数（开始计时）；0=停表 |
+| | bit1 `IMASK` | 1=屏蔽到期中断（只置 ISTATUS 不发 IRQ） |
+| | bit2 `ISTATUS` | 只读，1=已到期（TVAL 已到 0） |
+工作流：写 `TVAL` → 置 `ENABLE` → 每 tick 减 1 → 到 0 → `ISTATUS=1` 且发 IRQ。
+**处理 IRQ 时必须 reload `TVAL`**，否则定时器不再触发（"Tick 跳秒"的排查点）。
 
 ## 1.3 异常与向量表
 
@@ -145,7 +200,7 @@ msr daifset, #2   ; 置 PSTATE.I（关 IRQ）
 4. 把 `PC` 设为 `VBAR_EL1 + 偏移`（对应 16 槽之一）。
 
 **注意**：硬件只保存了 ELR 和 SPSR。**通用寄存器是软件（SAVE 宏）保存的**——
-这就是 `vectors.S` 里 `SAVE_EL1/SAVE_EL0` 存在的原因。若漏存任何寄存器，
+这就是 `phase5/vectors.S` 里 `SAVE_EL1/SAVE_EL0` 存在的原因。若漏存任何寄存器，
 C 处理函数一执行就会破坏被中断程序的现场。
 
 ### 1.3.3 向量表：16 个槽位
@@ -278,48 +333,76 @@ AArch64 默认 48 位虚拟地址（本项目 `TCR.T0SZ=16` → 64-16=48 位）�
 #define ATTR_IDX_DEVICE 1UL     /* AttrIndx=1 → MAIR Attr1(Device) */
 ```
 组装示例：
-- 表：`next_table | DESC_TABLE`（如 `pg_l0[0] = pg_l1 | 0x3`，`mm.c:72`）
-- 内核 2MB 块：`paddr | AF | SH | AP_EL1 | (ATTR_IDX_NORMAL<<2) | DESC_BLOCK`（`mm.c:89-90`）
-- 用户 4KB 页：`paddr | AF | SH | AP_EL0 | (ATTR_IDX_NORMAL<<2) | 0x3`（`mm.c:186`）
+- 表：`next_table | DESC_TABLE`（如 `pg_l0[0] = pg_l1 | 0x3`，`phase5/mm.c:72`）
+- 内核 2MB 块：`paddr | AF | SH | AP_EL1 | (ATTR_IDX_NORMAL<<2) | DESC_BLOCK`（`phase5/mm.c:89-90`）
+- 用户 4KB 页：`paddr | AF | SH | AP_EL0 | (ATTR_IDX_NORMAL<<2) | 0x3`（`phase5/mm.c:186`）
 
 > 提示：`(ATTR_IDX_NORMAL<<2)` 就是把 AttrIndx 拼进 [2:4] 的移位写法；
 > `(0<<2)` 数值为 0，容易误读成"没设置"，实际是 AttrIndx=0（Normal）。
 
-### 1.4.3 MAIR：内存属性
-`MAIR_EL1` 由 8 个 8 位属性字段组成（Attr0 在最低位字节）。每个 8 位编码：
-- **Device**：`00`=Device-nGnRnE（不合并、不重排、不强缓存、不重复读）
-- **Normal**：`Wb` 组合，如 `0xFF`=Normal Write-Back Read-Allocate Write-Allocate。
+### 1.4.3 MAIR：内存属性详解
+`MAIR_EL1` = 8 个 **8 位属性槽**（Attr0 在最低位字节，Attr7 最高）。页表描述符的
+`AttrIndx[2:4]`（3 位，0-7）选一个槽——**描述符只记索引，真正的语义存在 MAIR**。
+这样内核可以预设几种属性（Normal/Device/缓存策略…），页表里只放 3 位引用，省位。
 
-本项目 `MAIR=0x04FF`：Attr0=0xFF（Normal WBWA），Attr1=0x04（Device nGnRnE）。
-这就是**串口/GIC（Device）不可缓存、RAM（Normal）可缓存**的根源——
-Device 属性保证 MMIO 写不被合并、读不被缓存，这对硬件寄存器至关重要。
+**① Device 内存**（低 4 位编码；MMIO 专用）
+| 编码（8 位值） | 名称 | 语义 |
+|---|---|---|
+| `0x00` | Device-nGnRnE | 全不优化（最保守） |
+| `0x04` | Device-nGnRE | 允许提前写确认（E），禁合并（G）、禁重排（R） |
+| `0x08` | Device-nGRE | 允许合并 |
+| `0x0C` | Device-GRE | 全允许 |
 
-### 1.4.4 TCR 位域（本项目 tcr 值逐位拆解，`phase5/mm.c:98-103`）
-```
-TCR_EL1 位域：
-[5:0]  T0SZ = 16        → 低半地址空间 64-16 = 48 位
-[6]    RES0 = 0
-[7]    EPD0 = 0         → 不禁用 TTBR0 页表遍历
-[9:8]  IRGN0 = 1        → Inner Write-Back
-[11:10] ORGN0 = 1       → Outer Write-Back
-[13:12] SH0 = 3         → Inner Shareable
-[15:14] TG0 = 0         → 4KB 粒度（TTBR0 编码 00）
-[21:16] T1SZ = 16       → 高半地址空间 48 位
-[22]   A1 = 0           → ASID 用 TTBR0 的 ASID
-[23]   EPD1 = 0         → 不禁用 TTBR1 页表遍历
-[25:24] IRGN1 = 1
-[27:26] ORGN1 = 1
-[29:28] SH1 = 3
-[31:30] TG1 = 2         → 4KB 粒度（TTBR1 编码 10）
-[34:32] IPS = 2         → 40 位物理地址
-[36]   AS = 0           → ASID 8 位
-[37]   TBI0 = 0         → 不禁用 top-byte ignore
-```
+三个字母含义（每个都是"硬件可对你做的优化"，前缀 n = 禁止）：
+- **G / gathering（合并）**：连续多次小读写能否合并成一次总线事务。串口这种**有副作用**
+  的寄存器绝不能合并（一次写 = 一个字符），否则两次 `write` 可能变一次。
+- **R / reordering（重排）**：CPU/总线能否打乱访问顺序。设备寄存器**次序即语义**
+  （先写使能再写数据），乱序会破坏时序。
+- **E / early write acknowledge（提前写确认）**：写完后不等设备真正收下就继续。
+  UART 这类"写 FIFO"设备可接受（FIFO 已缓存数据），故可用 `nGnRE`。
+
+**② Normal 内存**（低 4 位 `10xx` = Write-Back；缓存策略在 bit[5:4]）
+| 编码 | 名称 | 语义 |
+|---|---|---|
+| `0xFF` | Normal WBWA | Write-Back（写回）、Read-Allocate + Write-Allocate：读写都缓存，回写时机由缓存决定——**RAM 用这个，性能最好** |
+| 其他 | Write-Through / Non-cacheable | 写直达内存 / 不缓存（教学内核不常用） |
+
+为什么 Device 不能缓存而 Normal 能：缓存是"留副本，之后可能覆盖/延迟"，
+而设备寄存器每次访问都有副作用（读可能消费数据、写有动作），副本会破坏语义；
+RAM 只是数据，副本安全。**这就是串口/GIC（Device 不可缓存）与 RAM（Normal 可缓存）的分野**。
+
+**本项目 `MAIR=0x04FF`**：Attr0=0xFF（Normal WBWA，给 RAM）、Attr1=0x04（Device-nGnRE，给 MMIO）。
+页表描述符 `AttrIndx=0` → RAM、`AttrIndx=1` → 设备（见 1.4.2 项目宏 `ATTR_IDX_*`）。
+
+### 1.4.4 TCR 位域与功能（`phase5/mm.c:98-103`）
+TCR 是"地址翻译的全局配置"，每个字段回答一个问题：
+- **虚拟地址多大？**（T0SZ/T1SZ）→ 分几级翻译、每次走几张页表
+- **页多大？**（TG0/TG1）→ 描述符覆盖范围、L3 页大小
+- **缓存/共享怎么定？**（IRGN/ORGN/SH）→ 与多核一致性、性能相关
+- **物理地址多大？**（IPS）→ 描述符里能编码多少物理地址位
+
+| 字段 | 本项目值 | 功能（答错的后果） |
+|---|---|---|
+| [5:0] T0SZ | 16 | 低半地址空间宽度 = 64-T0SZ = **48 位**。决定 VA 分几级翻译（48 位 → 4 级 L0-L3）与索引位数 |
+| [7] EPD0 | 0 | 不禁用 TTBR0 遍历。1=低半任何访问直接故障（不查表） |
+| [9:8] IRGN0、[11:10] ORGN0 | 1/1 | 低半的 Inner/Outer 缓存策略（Write-Back）。与缓存一致性协议相关，QEMU 教学单核影响小 |
+| [13:12] SH0 | 3（Inner） | 共享性：该内存是否多核共享、用什么一致性语义。教学选 Inner Shareable |
+| [15:14] TG0 | 0（4KB） | 低半页粒度：00=4KB、01=64KB、10=16KB。**决定 L3 页大小与 BADDR 对齐要求** |
+| [21:16] T1SZ | 16 | 高半地址空间宽度 = 48 位（可与 T0SZ 不同） |
+| [22] A1 | 0 | ASID 从 TTBR0 取(0)还是 TTBR1(1)。本项目未用 ASID（切换靠全刷 TLB） |
+| [23] EPD1 | 0 | 不禁用 TTBR1 遍历 |
+| [25:24] IRGN1、[27:26] ORGN1 | 1/1 | 高半缓存策略 |
+| [29:28] SH1 | 3 | 高半共享性 |
+| [31:30] TG1 | 2（4KB） | 高半页粒度。**TTBR1 的 4KB 编码是 `10`（TTBR0 是 `00`）**——最常见写错点，错则页表解析全乱 |
+| [34:32] IPS | 2（40 位） | 物理地址宽度（PA 上限 1TB）。**决定描述符能编码的物理地址位数**；比实际 PA 小 → 高位物理地址访问出错 |
+| [36] AS | 0 | ASID 宽度：0=8 位、1=16 位 |
+| [37] TBI0 | 0 | top-byte ignore：1=忽略 VA 最高字节（Linux 用于 tagged pointer）。本项目 0 |
+
 本项目 tcr 变量拼接：`(16<<0)|(16<<16)|(0<<14)|(2<<30)|(3<<12)|(3<<28)|(1<<8)|(1<<24)|(1<<10)|(1<<26)|(2<<32)`。
 其中 `3<<12`=SH0、`3<<28`=SH1、`1<<8`/`1<<24`=IRGN、`1<<10`/`1<<26`=ORGN、`2<<32`=IPS、
 `0<<14`=TG0（4KB）、`2<<30`=TG1（4KB）；T0SZ/T1SZ 由 `16<<0`/`16<<16` 显式给出，其余位默认 0。
 
-### 1.4.5 打开 MMU 的 9 步（`mm.c mmu_init`）
+### 1.4.5 打开 MMU 的 9 步（`phase5/mm.c mmu_init`）
 1. 清零页表；
 2. 连表链 `L0[0]→L1`、`L1[0]→L2_dev`、`L1[1]→L2_ram`；
 3. 映射设备区（UART 0x09000000、GIC 0x08000000 的 2MB 块，Device）；
@@ -336,7 +419,7 @@ TCR_EL1 位域：
 ### 1.4.6 identity mapping 与地址空间划分
 - **identity 映射**：虚拟地址 == 物理地址。内核未做分页重定位前最省事，本项目就是。
 - **TTBR0（低半）+ TTBR1（高半）**：Linux 把用户空间放 TTBR0（每进程切换）、内核放 TTBR1（恒定）。
-  本项目 phase1-4 双表同指 pg_l0（单地址空间，`mm.c:106-109` 注释已说明）；phase5 用 TTBR0 做进程切换。
+  本项目 phase1-4 双表同指 pg_l0（单地址空间，`phase5/mm.c:106-109` 注释已说明）；phase5 用 TTBR0 做进程切换。
 - **`tlbi vmalle1`**：VA 翻译缓存（TLB）在页表改后可能残留旧映射，必须全刷。
   `dsb sy` 等屏障保证刷新完成（`isb` 让后续取指用新映射）。
 
@@ -345,19 +428,19 @@ TCR_EL1 位域：
 ### 1.5.1 寻址模式
 | 模式 | 形式 | 语义 | 项目 |
 |---|---|---|---|
-| 立即数 | `mov x1,#0x18` | 立即数（AArch64 立即数有编码范围，汇编器可展开 movz/movk/movn） | `boot.S:38` |
-| 寄存器 | `mov x20,x0` | 直接传（`boot.S:10` 保存 DTB 到 x20） | `boot.S:10` |
-| PC 相对 | `adr x1,msg` | PC 加减 ±1MB；`adrp` ±4GB（页粒度） | `user_exec.S:9` |
-| 基址+偏移 | `ldr x0,[sp,#16]` | 无符号立即数偏移（4KB 内，按访问宽度缩放） | `vectors.S` 全篇 |
+| 立即数 | `mov x1,#0x18` | 立即数（AArch64 立即数有编码范围，汇编器可展开 movz/movk/movn） | `phase5/boot.S:38` |
+| 寄存器 | `mov x20,x0` | 直接传（`phase5/boot.S:10` 保存 DTB 到 x20） | `phase5/boot.S:10` |
+| PC 相对 | `adr x1,msg` | PC 加减 ±1MB；`adrp` ±4GB（页粒度） | `phase5/user_exec.S:9` |
+| 基址+偏移 | `ldr x0,[sp,#16]` | 无符号立即数偏移（4KB 内，按访问宽度缩放） | `phase5/vectors.S` 全篇 |
 | 前索引 | `stp x29,x30,[sp,#-16]!` | 先减/加偏移，再访问（! 表示更新基址） | 编译器 prologue |
-| 后索引 | `str x2,[x0],#8` | 先访问，再基址+=偏移 | `boot.S:57` |
+| 后索引 | `str x2,[x0],#8` | 先访问，再基址+=偏移 | `phase5/boot.S:57` |
 
 ### 1.5.2 数据传送
 - `ldr/stp`、`ldp/stp`：加载/成对加载。`stp` 一次写 16 字节，**要求地址 16 字节对齐**
   （`SAVE_EL1` 里 `[sp,#0],[sp,#16]…` 都是 16 对齐的）。
 - `ldr x0,=sym`：伪指令，汇编器在 literal pool（常量池）存 64 位地址，
   实际变成 `ldr x0,pool; ... pool: .quad sym`。加载位置与代码基址相关。
-- `adr`/`adrp`：真·PC 相对，**位置无关**（PIC）——`user_exec.S` 的 `adr x1,msg`
+- `adr`/`adrp`：真·PC 相对，**位置无关**（PIC）——`phase5/user_exec.S` 的 `adr x1,msg`
   使程序被复制到任意地址都能找到 msg。
 
 ### 1.5.3 算术/逻辑/移位
@@ -379,7 +462,7 @@ TCR_EL1 位域：
 
 条件码表：`EQ/NE`(相等)、`CS/CC`(进位)、`MI/PL`(负/正)、`VS/VC`(溢出)、
 `HI/LS`(无符号高于/不高于)、`GE/LT`、`GT/LE`（有符号比较）。
-`boot.S` 的 `b.eq`/`b.hs`（hs=无符号高于等于）就是例子。
+`phase5/boot.S` 的 `b.eq`/`b.hs`（hs=无符号高于等于）就是例子。
 
 ### 1.5.5 屏障与同步指令
 | 指令 | 全名 | 语义 | 必须场景 |
@@ -393,20 +476,20 @@ TCR_EL1 位域：
 **为什么需要屏障**：CPU 乱序执行 + 缓存层级使"读/写"可能不以程序顺序生效。
 系统寄存器（VBAR、TTBR、SCTLR）的改变必须 `isb` 确保后续指令真的用了新配置；
 页表/TLB 改动必须 `dsb`+`tlbi` 保证旧翻译不残留。项目里"改页表后 `tlbi vmalle1; dsb sy; isb`"
-是标准三连（`mm.c:112`、`proc.c:256-260`）。
+是标准三连（`phase5/mm.c:112`、`phase5/proc.c:256-260`）。
 
 ### 1.5.6 汇编器常用伪指令
 | 伪指令 | 作用 | 项目 |
 |---|---|---|
-| `.section .text.boot` | 放入指定段 | `boot.S:5`（保证排最前） |
-| `.global _start` | 导出符号 | `boot.S:6` |
-| `.balign N` | 对齐到 N 字节（填充 0） | `vectors.S` 每槽 0x80/0x800 |
+| `.section .text.boot` | 放入指定段 | `phase5/boot.S:5`（保证排最前） |
+| `.global _start` | 导出符号 | `phase5/boot.S:6` |
+| `.balign N` | 对齐到 N 字节（填充 0） | `phase5/vectors.S` 每槽 0x80/0x800 |
 | `.macro NAME` / `.endm` | 宏定义 | `SAVE_EL1` 等 |
 | `.equ` | 定义常量 | — |
-| `.byte/.word/.quad/.ascii` | 数据定义 | `user_exec.S:17 .ascii` |
+| `.byte/.word/.quad/.ascii` | 数据定义 | `phase5/user_exec.S:17 .ascii` |
 | `/* */`、`//` | 注释 | 本项目统一 `/* */` |
 
-## 1.6 汇编/S 文件与宏（读 vectors.S 必备）
+## 1.6 汇编/S 文件与宏（读 phase5/vectors.S 必备）
 `SAVE_EL1` 是 `.macro`，展开后是一大段 `stp`。宏的好处：4 个向量公共路径可复用，
 且 `.macro` 支持参数（本项目宏无参，靠名字区分 EL0/EL1 版本）。
 宏内的本地标签用 `\@` 或数字标签避免多次展开冲突（本项目宏内无标签，安全）。
@@ -475,7 +558,7 @@ ELF 文件
 | `p_align` | 对齐（vaddr/p_offset 都应按此对齐） |
 
 **为什么 memsz ≥ filesz**：`.bss` 未初始化变量不占文件空间但占内存。
-装载器把 `filesz` 字节拷进页后，`filesz→memsz` 之间必须清零（本项目 `alloc_page` 已清零，见 `elf.c:58-70`）。
+装载器把 `filesz` 字节拷进页后，`filesz→memsz` 之间必须清零（本项目 `alloc_page` 已清零，见 `phase5/elf.c:58-70`）。
 
 ## 2.5 Section 与 Segment 的关系
 - 一个 PT_LOAD 段通常包含多个节（如 `.text+.rodata` 合成可读可执行段，`.data+.bss` 合成可写段）。
@@ -512,7 +595,7 @@ ELF 文件
   绝对寻址（`ldr x0,=sym`）回填完整 64 位；PC 相对（`bl`/`adr`）回填偏移。
 - **链接地址 vs 加载地址**：链接地址 = 链接器假设程序要放的地址；加载地址 = 实际放的地址。
   若两者不同，绝对寻址全错——这是裸机最常见的"跑飞"原因。
-- **为什么 `.text.boot` 必须排最前**（`linker.ld:12-15`）：CPU 从镜像首字节执行，
+- **为什么 `.text.boot` 必须排最前**（`phase5/linker.ld:12-15`）：CPU 从镜像首字节执行，
   第一字节必须是 `_start`。
 - **用户程序独立链接**：单独以目标基址链接（如 `-Ttext 0x400000`），加载后入口/绝对地址
   与链接一致，才能用绝对寻址。
@@ -522,7 +605,7 @@ ELF 文件
 ## 3.1 为什么需要设备树
 x86 有 PCI/ACPI 枚举，能"发现"硬件。ARM 没有统一总线枚举——内存多大、
 串口/中断控制器地址都随开发板不同。固件把"板上有什么、在哪"写成一棵**设备树**，
-启动时把地址放 `x0` 传给内核（`boot.S:10` 保存，`boot.S:72` 传 `kernel_main`）。
+启动时把地址放 `x0` 传给内核（`phase5/boot.S:10` 保存，`phase5/boot.S:72` 传 `kernel_main`）。
 内核自己解析才知道在什么板上、内存多大、外设在哪。
 
 ## 3.2 FDT 的物理布局
@@ -563,7 +646,7 @@ DTB 物理内存
 
 ### 3.2.3 PROP 的 nameoff 是什么
 PROP 不内嵌属性名，而是给一个**指向 strings block 的偏移**（nameoff）。
-解析时 `name = (char *)(strings_base + nameoff)`（`dtb.c:92`）。
+解析时 `name = (char *)(strings_base + nameoff)`（`phase1/dtb.c:92`）。
 字符串池去重是 FDT 压缩手段（多个节点共用"compatible"等名字）。
 
 ### 3.2.4 地址编码：cell 与 #address-cells
@@ -571,11 +654,11 @@ PROP 不内嵌属性名，而是给一个**指向 strings block 的偏移**（na
 - 节点属性 `#address-cells`/`#size-cells` 声明"该节点的地址/长度占几个 cell"。
   QEMU virt 的根节点为 `2+2`：64 位地址 + 64 位长度。
 - `memory@40000000` 节点的 `reg = [addr_hi, addr_lo, size_hi, size_lo]` = 16 字节。
-  解析：`base = hi<<32|lo`，`size = hi<<32|lo`（`dtb.c:100-101`）。
+  解析：`base = hi<<32|lo`，`size = hi<<32|lo`（`phase1/dtb.c:100-101`）。
 
 ### 3.2.5 大端与小端
 ARM64 是小端，但 **FDT 强制所有多字节值大端**。
-`be32()` 用 `__builtin_bswap32` 交换字节序（`dtb.c:28-33`）。
+`be32()` 用 `__builtin_bswap32` 交换字节序（`phase1/dtb.c:28-33`）。
 这是"协议固定端序"的典型——不管 CPU 什么端序，协议说自己是什么就得转换。
 
 ## 3.3 解析 memory 节点（通用流程 + 回查）
@@ -617,7 +700,7 @@ C 标准规定：对非 volatile 对象的读写，编译器可以随意合并�
 3. **寄存器访问重排**：先写 GICD_CTLR 再写 ISENABLER，可能被换序（配置错乱）。
 
 **解法**：`volatile` 告诉编译器"每次访问都必须真实发生、不得合并/重排/优化掉"。
-项目里 `UART0_DR/UART0_FR`（`uart.c:5-6`）、`GICC_IAR/EOIR`（`irq.c:8-9`）
+项目里 `UART0_DR/UART0_FR`（`phase1/uart.c:5-6`）、`GICC_IAR/EOIR`（`phase5/irq.c:8-9`）
 全部是 `*(volatile unsigned int *)addr`。
 
 **忙等循环为什么必须 volatile**：
@@ -633,10 +716,10 @@ MMIO 内存类型的 Device 属性（MAIR Attr1）才保证硬件不缓存不合
 ## 4.2 常用 GCC 属性
 | 属性 | 作用 | 项目 | 原因 |
 |---|---|---|---|
-| `aligned(4096)` | 变量 4KB 对齐 | 页表 `pg_l0/l1/l2_*`（`mm.c:61-64`） | MMU 要求页表基址 4KB 对齐，否则翻译错误/直接挂 |
-| `aligned(8)` | 8 字节对齐 | `dtb_copy`（`dtb.c:25`） | 结构按 8 字节读安全 |
-| `packed` | 取消结构体填充 | ELF 头/PHDR（`elf.c:22,33`） | 结构布局必须与文件字节精确一致，填充会错位 |
-| `section(".xxx")` | 放入指定节 | `.text.boot`（`boot.S:5`） | 控制链接布局 |
+ | `aligned(4096)` | 变量 4KB 对齐 | 页表 `pg_l0/l1/l2_*`（`phase5/mm.c:61-64`） | MMU 要求页表基址 4KB 对齐，否则翻译错误/直接挂 |
+ | `aligned(8)` | 8 字节对齐 | `dtb_copy`（`phase1/dtb.c:25`） | 结构按 8 字节读安全 |
+ | `packed` | 取消结构体填充 | ELF 头/PHDR（`phase5/elf.c:22,33`） | 结构布局必须与文件字节精确一致，填充会错位 |
+ | `section(".xxx")` | 放入指定节 | `.text.boot`（`phase5/boot.S:5`） | 控制链接布局 |
 | `noreturn` | 声明函数不返回 | （`while(1)` 函数可加） | 编译器优化/警告 |
 
 **packed 的代价**：取消对齐 → 未对齐访问可能变慢或（某些平台）异常。
@@ -675,7 +758,7 @@ register long x8 asm("x8") = n;   // 绑定到具体寄存器，编译器不得�
 register long x0 asm("x0") = a0;
 asm volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
 ```
-`syscall.c`/`kernel.c` 的 `raw_syscall` 用这套：参数进 x0-x2、调用号进 x8、`svc #0`。
+`phase5/syscall.c`/`phase5/kernel.c` 的 `raw_syscall` 用这套：参数进 x0-x2、调用号进 x8、`svc #0`。
 `"+r"(x0)` 让返回值留在 x0 读回。
 
 ## 4.4 编译器内置函数
@@ -690,21 +773,21 @@ asm volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
 ## 4.5 位运算惯用法（读页表/页分配代码必会）
 | 表达式 | 含义 | 项目 |
 |---|---|---|
-| `p & ~0xFFFUL` | 清低 12 位 = 取 4KB 页基址 | 全文 `mm.c`/`proc.c` 的 `& ~0xFFFUL` |
+| `p & ~0xFFFUL` | 清低 12 位 = 取 4KB 页基址 | 全文各 phase 的 `mm.c`/`proc.c` 的 `& ~0xFFFUL` |
 | `(va >> 21) & 0x1FF` | L2 索引（2MB 粒度） | `map_page` |
 | `(va >> 12) & 0x1FF` | L3 索引（4KB 粒度） | `map_page` |
 | `(v + 4095) & ~4095UL` | 向上对齐到 4KB | `mm_init align_up` |
-| `(p + 3) & ~3UL` | 向上对齐到 4 字节 | `dtb.c` token 对齐 |
+| `(p + 3) & ~3UL` | 向上对齐到 4 字节 | `phase1/dtb.c` token 对齐 |
 | `(1UL << 6)` | 构造 AP=EL0 位 | `map_page` 调用 |
-| `x >> 26 & 0x3F` | 提取 ESR 的 EC 字段 | `kernel.c` |
+| `x >> 26 & 0x3F` | 提取 ESR 的 EC 字段 | `phase5/kernel.c` |
 
 **为什么 `& ~0xFFFUL` 而不是 `& 0xFFFFFFFFFFFFF000`**：短且对任意 64 位输入正确；
 清低 12 位就是页对齐。
 
 ## 4.6 freestanding（无 libc）注意事项
 - **没有**：`stdio`/`stdlib`/`string`/`malloc`/`printf`/启动代码。
-- 手写替代：`kprintf`（格式化）、`str_eq`（`dtb.c:36-43`）、页分配器、堆分配器。
-- 全局变量在 `.bss`，**初值靠 `boot.S` 清零**——不保证 QEMU 冷启动给零。
+- 手写替代：`phase1/kprintf`（格式化）、`str_eq`（`phase1/dtb.c:36-43`）、页分配器、堆分配器。
+- 全局变量在 `.bss`，**初值靠 `phase5/boot.S` 清零**——不保证 QEMU 冷启动给零。
 - 编译选项：`-ffreestanding`（不用标准库头/不自动进 main），`-nostdlib`（不链接 libc/启动代码）。
 - **`-lgcc`**：链接编译器运行时库（`__aeabi_*`、64 位除法 `__aeabi_ldivmod` 等），
   因为裸机没有 libgcc 之外的 libc 提供这些。若代码出现除法、`__udivdi3` 未定义，
@@ -717,7 +800,7 @@ asm volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
 unsigned long paddr = (unsigned long)pt;                    // 指针→整数
 ```
 `alloc_page` 返回 `unsigned long`（物理地址），用时再 `(unsigned long *)paddr` 转换
-（`mm.c:24` 把它当链表结点写入指针）。整数与指针同宽（AArch64 都是 64 位），
+（`phase5/mm.c:24` 把它当链表结点写入指针）。整数与指针同宽（AArch64 都是 64 位），
 直接转换是安全且有意的。
 
 # 第 5 章 操作系统原理（通用原理 + 项目回查）
@@ -726,22 +809,22 @@ unsigned long paddr = (unsigned long)pt;                    // 指针→整数
 
 | 阶段 | 做了什么 | 回查 |
 |---|---|---|
-| 上电 | CPU 从高特权级开始，`x0` = DTB 地址 | `boot.S` |
-| 早期汇编 | 多核停车、判断 EL、降 EL、清 BSS、内核栈、装向量表 | `boot.S` |
+| 上电 | CPU 从高特权级开始，`x0` = DTB 地址 | `phase5/boot.S` |
+| 早期汇编 | 多核停车、判断 EL、降 EL、清 BSS、内核栈、装向量表 | `phase5/boot.S` |
 | 架构初始化 | MMU/页表/MAIR/TCR | `phase1/mm.c` |
-| 堆 | kmalloc/kfree | `heap.c` |
-| 中断 | 中断控制器初始化、定时器 | `gic.c`/`timer.c` |
-| 进程/线程 | 创建/切换/调度/退出 | `proc.c` `sched.S` |
-| 系统调用 | SVC 陷入分发 | `syscall.c` `vectors.S` |
+| 堆 | kmalloc/kfree | `phase1/heap.c` |
+| 中断 | 中断控制器初始化、定时器 | `phase2/gic.c`/`phase2/timer.c` |
+| 进程/线程 | 创建/切换/调度/退出 | `phase5/proc.c` `phase5/sched.S` |
+| 系统调用 | SVC 陷入分发 | `phase5/syscall.c` `phase5/vectors.S` |
 
 **早期汇编每步为什么**：
-1. **多核停车**：`mpidr_el1[1:0]` 是核号（`boot.S:14-15`），非 0 核 `wfe` 死等。
+1. **多核停车**：`mpidr_el1[1:0]` 是核号（`phase5/boot.S:14-15`），非 0 核 `wfe` 死等。
    为什么：多核同时初始化共享变量（BSS、页表）会竞争；先单核跑通最简单。
 2. **降 EL**：固件可能在 EL2 启动。EL1 内核不该跑在 EL2（特权高、行为不同）。
    `drop_to_el1` 用标准"eret 模板"（设 HCR/ELR/SPSR → eret）。
 3. **清 BSS**：`.bss` 变量初值必须 0（C 语义），硬件不保证。`__bss_start→__bss_end` 逐 8 字节写 0
-   （`boot.S:51-59`）。
-4. **内核栈**：C 函数要栈。`sp = stack_top`（`linker.ld` 里 `.bss` 尾部预留 64KB）。
+   （`phase5/boot.S:51-59`）。
+4. **内核栈**：C 函数要栈。`sp = stack_top`（`phase5/linker.ld` 里 `.bss` 尾部预留 64KB）。
 5. **装向量表**：`VBAR_EL1 = exception_vectors` + `isb`——不装的话异常直接进默认地址（可能死循环）。
 6. **调 C**：`bl kernel_main(dtb)`。
 
@@ -859,7 +942,7 @@ schedule 切走的 next 会在中断返回路径恢复自己的现场——对 n
 ```
 - 用户地址空间与内核地址空间**分半**：低半（TTBR0）每进程私有，高半（TTBR1）所有进程共享
   内核映射。这样切换进程只需换 TTBR0（`phase5/mm.c:124-141`）。
-- 页表是**懒分配**：`map_page` 沿 L0→L1→L2→L3 下钻，缺中间级就现场分配（`mm.c:168-187`）。
+- 页表是**懒分配**：`map_page` 沿 L0→L1→L2→L3 下钻，缺中间级就现场分配（`phase5/mm.c:168-187`）。
 
 ### 5.4.3 切换地址空间（进程切换的关键）
 进程切换时若 next 有自己的地址空间：
@@ -904,11 +987,11 @@ svc #0       → 异常 → 0x400 槽            ...
                 handle_syscall       返回后 eret → x0=ret
                 RESTORE_EL0
 ```
-- **调用号放 x8**（Linux 惯例）：`syscall.c` 用 `regs->x[8]` 取。
+- **调用号放 x8**（Linux 惯例）：`phase5/syscall.c` 用 `regs->x[8]` 取。
 - **参数在 x0-x2**（教学内核只用前几个；AAPCS64/Linux 完整 ABI 前 8 个参数在 x0-x7，第 9 个起入栈）。
-- **返回值写回 `regs->x[0]`**：`eret` 后用户读 x0 即结果（`syscall.c:51`）。
+- **返回值写回 `regs->x[0]`**：`eret` 后用户读 x0 即结果（`phase5/syscall.c:51`）。
 - **`svc #0` 的立即数被忽略**——`x8` 才是调用号（这是常见误解）。
-- `raw_syscall`（`kernel.c`）用内联汇编封装，C 用户程序（init_user）直接调。
+- `raw_syscall`（`phase5/kernel.c`）用内联汇编封装，C 用户程序（init_user）直接调。
 
 ## 5.6 同步与并发（单核：关中断当锁）
 
@@ -1004,7 +1087,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 | `-M virt` | ARM64 虚拟开发板 | 内存 0x40000000 起 128MB；GIC/UART 固定地址 |
 | `-cpu cortex-a53` | 指定 CPU 型号 | 强制 AArch64，避免默认版本差异 |
 | `-nographic` | 串口重定向到终端 | kprintf 输出直接可见；退出 `Ctrl-A x` |
-| `-kernel` | 加载裸二进制到 0x40080000 并执行 | 与 linker.ld 基址一致 |
+| `-kernel` | 加载裸二进制到 0x40080000 并执行 | 与 phase5/linker.ld 基址一致 |
 | `-S -s` | 启动即挂起 + 开 gdb 端口 1234 | 调试 |
 
 ## 6.2 virt 平台硬件地址
@@ -1022,7 +1105,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 - 无输出/卡死的排查：加 `-d in_asm` 看反汇编，或 `-d int` 看中断，或 GDB 单步。
 
 ## 6.4 QEMU 与真实硬件的差别
-1. **启动 EL 不同**：QEMU 可 EL1 或 EL2 启动，`boot.S` 兼容两种。
+1. **启动 EL 不同**：QEMU 可 EL1 或 EL2 启动，`phase5/boot.S` 兼容两种。
 2. **内存内容**：QEMU 冷启动 RAM 可能非零，所以 BSS 显式清零。
 3. **DTB**：QEMU 传的设备树在 RAM 中，且会被后续分配覆盖 → 必须先 `dtb_relocate`。
 4. **GIC 版本**：virt 用 GICv2（GICC/GICD MMIO），真实 SoC 常是 GICv3（系统寄存器）。
@@ -1035,7 +1118,7 @@ qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 user_exec.S ─as─→ user_exec.o ─(gcc -Ttext)─→ user_exec.elf ─objcopy─→ user_exec.bin
 boot.S ─as─→ boot.o ┐
 vectors.S ─as─→ vectors.o │
-sched.S ─as─→ sched.o ├─(gcc -T linker.ld)─→ kernel.elf ─objcopy─→ kernel.bin
+sched.S ─as─→ sched.o ├─(gcc -T linker.ld，各 phase 一份)─→ kernel.elf ─objcopy─→ kernel.bin
 *.c ─gcc -c─→ *.o ─────┘
 ```
 - `as` 汇编器：`.S`（需预处理的汇编）→ `.o`（可重定位目标文件）。
@@ -1043,7 +1126,7 @@ sched.S ─as─→ sched.o ├─(gcc -T linker.ld)─→ kernel.elf ─objcopy
 - `gcc -T` 链接器：`.o` 们 → 可执行 ELF（分配地址、解析符号、合并节）。
 - `objcopy -O binary`：剥掉 ELF 头 → 裸字节（`.bin`）。
 
-## 7.2 编译选项详解（`Makefile:8-9`）
+## 7.2 编译选项详解（`phase5/Makefile:8-9`）
 | 选项 | 含义 | 为什么 |
 |---|---|---|
 | `-std=gnu99` | C99 + GNU 扩展 | `for(int i..)` 等 |
@@ -1055,11 +1138,11 @@ sched.S ─as─→ sched.o ├─(gcc -T linker.ld)─→ kernel.elf ─objcopy
 | `-lgcc` | 链接编译器运行时 | 提供除法等 |
 
 **`-mgeneral-regs-only` 为什么必须**：编译器在优化时可能生成 NEON（`v0-v31`）指令，
-比如把清页表循环向量化（`mm.c:68` 注释）。EL1 默认未启用 FP/SIMD，
+比如把清页表循环向量化（`phase5/mm.c:68` 注释）。EL1 默认未启用 FP/SIMD，
 一执行 `fmov`/`dup` 等就触发 `ESR.EC=0x00 Unknown` 异常（phase1 曾踩坑）。
 这个选项让编译器只敢用通用寄存器。
 
-## 7.3 链接脚本（`linker.ld`）
+## 7.3 链接脚本（`phase5/linker.ld`）
 ```ld
 ENTRY(_start)           ; 入口符号
 . = 0x40080000;         ; 位置计数器 = 链接基址（必须 = QEMU 加载地址）
@@ -1082,8 +1165,8 @@ SECTIONS {
 栈溢出会静默覆盖代码/变量（难查）；放后面则溢出撞变量区（可观察/可保护）。
 
 **链接脚本暴露给 C/汇编的符号**：`__bss_start`、`__bss_end`、`stack_top` 是链接器符号，
-在汇编里 `ldr x0,=__bss_start`（`boot.S:52-53`）取它们的**地址**。
-C 里用 `extern char __bss_start[]; (unsigned long)__bss_start`（`mm.c:5,20`）。
+在汇编里 `ldr x0,=__bss_start`（`phase5/boot.S:52-53`）取它们的**地址**。
+C 里用 `extern char __bss_end[]; (unsigned long)__bss_end`（`phase5/mm.c:5`）。
 
 ## 7.4 重定位与符号（链接原理）
 - 每个 `.o` 有自己的节和"未解析符号"（如 `uart_putchar`、`kernel_main`）。
@@ -1108,7 +1191,7 @@ C 里用 `extern char __bss_start[]; (unsigned long)__bss_start`（`mm.c:5,20`�
 |---|---|---|
 | `undefined reference to 'kernel_main'` | 符号未定义/未链接 | 检查拼写、是否加入 OBJS |
 | `multiple definition` | 重复定义 | 检查是否 `#include` 了 .c 而非 .h |
-| 链接后跑飞 | 基址/入口/布局错 | 核对 linker.ld 基址、`.text.boot` 顺序 |
+| 链接后跑飞 | 基址/入口/布局错 | 核对 phase5/linker.ld 基址、`.text.boot` 顺序 |
 | 绝对地址错乱 | 加载地址 ≠ 链接地址 | 保持 0x40080000 |
 | 栈溢出静默 | 栈未对齐/太小 | `ALIGN(16)`、调大 0x10000 |
 
@@ -1156,11 +1239,11 @@ aarch64-elf-gdb kernel.elf
 |---|---|---|
 | `Unknown EC=0x00` | EL1 未开 FP，NEON/浮点指令 | 编译加 `-mgeneral-regs-only`；清页表循环易被向量化 |
 | Data Abort EC=0x24/0x25 | 访问未映射地址/权限不足 | 看 `FAR_EL1`；查页表是否建、AP 对不对；`tlbi` 是否刷 |
-| 一开 MMU 就挂 | 页表未 4K 对齐/描述符位错/没 identity | `nm` 查 `pg_l0` 对齐；对照 `mm.c` 9 步 |
+| 一开 MMU 就挂 | 页表未 4K 对齐/描述符位错/没 identity | `nm` 查 `pg_l0` 对齐；对照 `phase5/mm.c` 9 步 |
 | 跑飞（PC 乱） | 链接基址错/栈不对齐/LR 被覆盖 | 基址 0x40080000；`ALIGN(16)`；看栈是否越界 |
-| 定时器不触发 | DAIF.I 没开/ISENABLER 没使能/漏 EOIR | `daifclr`（sched.S）；`gic.c`；`irq.c` 末尾 EOIR |
+| 定时器不触发 | DAIF.I 没开/ISENABLER 没使能/漏 EOIR | `daifclr`（`phase5/sched.S`）；`phase2/gic.c`；`phase5/irq.c` 末尾 EOIR |
 | Tick 跳秒 | 没重载 `cntv_tval_el0` | `timer_reload` 在 IRQ 里 |
-| 系统调用返回错 | 返回值没写回 `regs->x[0]` | `syscall.c:51` |
+| 系统调用返回错 | 返回值没写回 `regs->x[0]` | `phase5/syscall.c:51` |
 | fork/exec 后崩 | 页表复制不全/没刷 TLB/栈页被释放 | `sys_fork` copied；`sys_exec` tlbi；`free_user_pgdir` |
 | 打印乱码 | UART 忙等漏/换行 | `uart_putchar` TXFF 判断 |
 | 死循环 | wfe/wfi 或 `while(1)` 停在已知点 | GDB 看 PC 在哪 |
@@ -1189,17 +1272,17 @@ aarch64-elf-gdb kernel.elf
 | ELF 结构与加载 | 第 2 章 + `phase5/elf.c` |
 | 设备树 DTB | 第 3 章 + `phase1/dtb.c` |
 | volatile/属性/内联汇编/位运算 | 第 4 章 |
-| 启动流程 | 5.1 + `boot.S` |
-| 中断/GIC | 5.2 + `phase2/gic.c`、`irq.c` |
-| 上下文切换/调度 | 5.3 + `phase3/sched.S`、`proc.c` |
+| 启动流程 | 5.1 + `phase5/boot.S` |
+| 中断/GIC | 5.2 + `phase2/gic.c`、`phase5/irq.c` |
+| 上下文切换/调度 | 5.3 + `phase5/sched.S`、`phase5/proc.c` |
 | 进程/fork/exec/wait | 5.4 + `phase5/proc.c` |
-| 系统调用 ABI | 5.5 + `syscall.c`、`kernel.c` |
+| 系统调用 ABI | 5.5 + `phase5/syscall.c`、`phase5/kernel.c` |
 | 用户态地基（异常隔离/初始栈 ABI/execve 传参/FPU/brk/copy_from_user/负 errno） | 5.8 + `phase6` 各文件 |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
-| 编译链接 | 第 7 章 + `Makefile`、`linker.ld` |
+| 编译链接 | 第 7 章 + `phase5/Makefile`、`phase5/linker.ld` |
 | 调试与故障排查 | 第 8 章 |
-| 串口/打印/堆 | `phase1/uart.c`、`kprintf.c`、`heap.c` |
+| 串口/打印/堆 | `phase1/uart.c`、`phase1/kprintf.c`、`phase1/heap.c` |
 | 运行验证 | 各 `phaseN.md` + 8.5 |
 
 
