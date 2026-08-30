@@ -48,7 +48,7 @@ void mm_dump(void) {
     kprintf("mm: total=%d free=%d used=%d\n", (int)total_pages, (int)free_pages, (int)(total_pages - free_pages));
 }
 
-    /* 页表描述符类型位：低 2 位 01=块、10/11=指向下一级表 */
+    /* 页表描述符类型位：低 2 位 01=块、11=表/L3 页（00=无效） */
 #define DESC_TABLE 0x3UL
 #define DESC_BLOCK 0x1UL
 #define ATTR_AF    (1UL << 10)    /* bit10 Accessed：访问过置 1 */
@@ -56,7 +56,7 @@ void mm_dump(void) {
 #define ATTR_AP_RW_EL1 (0UL << 6) /* bit6-7 AP=00：仅 EL1 可读写 */
 #define ATTR_AP_RW_EL0 (1UL << 6) /* AP=01：EL1/EL0 都可读写（用户页） */
 #define ATTR_IDX_NORMAL 0UL       /* MAIR 索引 0：Normal 内存 */
-#define ATTR_IDX_DEVICE 1UL       /* MAIR 索引 1：Device nGnRnE */
+#define ATTR_IDX_DEVICE 1UL       /* MAIR 索引 1：Device nGnRE(0x04) */
 
 __attribute__((aligned(4096))) unsigned long pg_l0[512];
 __attribute__((aligned(4096))) static unsigned long pg_l1[512];
@@ -90,7 +90,7 @@ void mmu_init(void) {
                      | (ATTR_IDX_NORMAL << 2) | DESC_BLOCK;
     }
 
-    /* 5) MAIR：Attr0=0xFF(Normal WBWA)，Attr1=0x04(Device nGnRnE) */
+    /* 5) MAIR：Attr0=0xFF(Normal WBWA)，Attr1=0x04(Device nGnRE) */
     __asm__ volatile("msr mair_el1, %0" :: "r"(0x00000000000004FFUL));
 
     /* 6) TCR：4KB 粒度；T0SZ/T1SZ=16（虚拟地址 48 位）；TG0/TG1=4KB；

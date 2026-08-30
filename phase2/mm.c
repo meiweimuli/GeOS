@@ -78,7 +78,7 @@ void mm_dump(void) {
 #define ATTR_SH_INNER (3UL << 8)  /* Inner Shareable */
 #define ATTR_AP_RW (0UL << 6)  /* EL1 可读写 */
 
-    /* MAIR 索引：0=Normal(0xFF), 1=Device nGnRnE(0x04) */
+    /* MAIR 索引：0=Normal(0xFF), 1=Device nGnRE(0x04，允许提前写确认) */
 #define ATTR_IDX_NORMAL 0UL
 #define ATTR_IDX_DEVICE 1UL
 

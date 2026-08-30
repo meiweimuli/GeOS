@@ -52,13 +52,89 @@ cbz  x0, core_zero
 ```
 只让 0 号核心继续，其余 `wfe` 休眠。
 
-### 2.2 EL2→EL1 降权
+### 2.2 EL2→EL1 降权（逐行）
+
+**为什么要降权**：ARM 有 4 个异常级别——EL0 用户态 / **EL1 内核态** / EL2 虚拟机监控 / EL3 安全固件。
+GeOS 内核设计跑在 **EL1**：EL1 才有操作系统要的全部特权（MMU、中断、系统寄存器），
+而 EL2 是给"hypervisor（虚拟机监控器）"用的，权限模型与寄存器集合都不一样。
+QEMU `-kernel` 启动时**可能从 EL1 直接开始，也可能从 EL2 开始**（随 QEMU 版本/参数而变），
+所以内核必须两种情况都处理：发现自己停在 EL2 就主动降回 EL1。
+
 ```asm
-mrs  x0, CurrentEL
+mrs  x0, CurrentEL          /* 读当前异常级别 */
 cmp  x0, #0x8
-b.eq drop_to_el1
+b.eq drop_to_el1            /* 是 EL2 → 去降权 */
+b    el1_setup              /* 是 EL1 → 直接初始化 */
 ```
-`CurrentEL[3:2]=0x4(EL1)/0x8(EL2)`，QEMU 两种启动级别都要处理；`HCR_EL2.RW=1, ELR_EL2=el1_setup, SPSR_EL2=0x5(EL1h), eret`。
+- `CurrentEL[3:2]`：硬件把"当前 EL 号 × 4"编码在这里——`0x4`=EL1、`0x8`=EL2。
+  为什么放 [3:2] 而非最低位：这是硬件约定，读出来用 0x4/0x8 直接比较即可。
+- 只写"假设 EL1"会在 EL2 启动的 QEMU 上失败；只写"假设 EL2"则在 EL1 启动时
+  `eret` 降到一个不存在的级别——所以**先判断再分流**。
+
+**降权 = 一次"受控的异常返回"**。CPU 不允许软件随意改 EL，唯一途径是 `eret` 从高 EL
+返回低 EL。`eret` 原子地做两件事：
+- `PC ← ELR_EL2`（回 EL1 后从哪个地址继续执行）；
+- `PSTATE ← SPSR_EL2`（回 EL1 后处于哪个 EL、用哪个栈、开不开中断）。
+
+所以降权流程 = **先配好 ELR_EL2 和 SPSR_EL2，再 `eret`**。逐条看：
+
+```asm
+drop_to_el1:
+    /* 1) HCR_EL2.RW=1：让 EL1 以 AArch64（64 位）运行 */
+    mov  x1, #(1 << 31)
+    msr  HCR_EL2, x1
+```
+- `HCR_EL2`（Hypervisor Configuration Register）是 EL2 的控制寄存器，bit31 = `RW`。
+  `RW=1`：低一层的 EL1 使用 AArch64；`RW=0`：EL1 是 AArch32。
+  **不设这一步：`eret` 到 EL1 后 CPU 按 32 位解释指令，64 位内核直接崩**。
+
+```asm
+    /* 2) ELR_EL2 = el1_setup：降权后要继续执行的地址 */
+    adr  x1, el1_setup
+    msr  ELR_EL2, x1
+```
+- `ELR_EL2`（Exception Link Register）是 `eret` 的目标 PC。`adr` 取 `el1_setup` 的地址
+  （PC 相对、位置无关）。**配错：eret 跳到错误地址，直接跑飞**。
+
+```asm
+    /* 3) SPSR_EL2 = 0x5：返回状态 = EL1h（AArch64 + EL1 + 用 SP_EL1 + 开中断） */
+    mov  x1, #0x5
+    msr  SPSR_EL2, x1
+```
+- `SPSR_EL2`（Saved Program Status Register）是 `eret` 后写入 PSTATE 的状态快照。
+  `0x5 = 0b0101`，逐位拆：
+  | SPSR 位 | 值 | 含义 |
+  |---|---|---|
+  | `M[4]`（bit4） | 0 | AArch64 指令集 |
+  | `M[3:2]`（bit3:2） | `01` | 目标级别 EL1 |
+  | `M[0]`（bit0） | 1 | **EL1h**：用本 EL 专用栈 `SP_EL1`（而非 SP_EL0） |
+  | DAIF（bit9:6） | 0 | 返回后**中断全开**（之后进 C 才能用定时器中断） |
+- **若配成 `0x4`（EL1t，M[0]=0）会怎样**：用 `SP_EL0` 当内核栈——而 SP_EL0 是留给用户态的，
+  内核栈会被用户态换走。所以内核必须选 EL1h（用 SP_EL1）。
+
+```asm
+    /* 4) eret：真正跳回 EL1 的 el1_setup */
+    eret
+```
+- `eret`（Exception Return）原子完成：`PC=ELR_EL2`、`PSTATE=SPSR_EL2`。
+  执行后 PC 停在 `el1_setup`，已处于 EL1、用 SP_EL1、中断开启。
+
+**降权前后状态对比**：
+| 项 | eret 前（EL2） | eret 后（EL1） |
+|---|---|---|
+| EL | 2 | 1 |
+| PC | `drop_to_el1` 内部 | `el1_setup` |
+| SP | EL2 栈 | SP_EL1 |
+| 指令集 | AArch64 | AArch64（由 HCR.RW 保证） |
+| 中断 | 屏蔽中 | 开启（SPSR.DAIF=0） |
+
+> **为什么不能直接跑在 EL2**：EL2 的语义是为虚拟化设计的——权限模型、系统寄存器集合、
+> 异常模型都与 EL1 不同；把内核跑在 EL2 上，许多 EL1 寄存器不可访问、行为不标准，
+> 且无法做成"用户态 EL0 + 内核 EL1"的经典划分。降到 EL1 才是内核的"正统位置"。
+>
+> **进阶（phase2 起）**：内核要用虚拟定时器，降权时还需配 `CNTHCTL_EL2`（放行 EL1 访问
+> `CNTVCT/CNTV_TVAL`，否则访问 trap 回 EL2）与 `CNTVOFF_EL2`——见 `phase5/boot.S` 的
+> 完整降权段，字段功能见 KNOWLEDGE.md 1.2.3。
 
 ### 2.3 BSS 清零（本阶段新增）
 ```asm

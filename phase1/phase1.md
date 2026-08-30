@@ -146,10 +146,13 @@ DTB header: magic=0xd00dfeed totalsize=1048576
 RAM from DTB: base=0x40000000 size=0x8000000 (128 MB)
 mm: RAM [0x40000000 - 0x48000000] size=128 MB
 mm: kernel_end=0x40299000 free_pages=32103
+mm: total=32103 free=32103 used=0
 alloc p1=0x47fff000 p2=0x47ffe000
 free p1
+mm: total=32103 free=32102 used=1
 mmu: enabled (identity map RAM + UART)
 MMU test: kprintf still works after enable
+heap: ready
 kmalloc a=0x47ffe018 b=0x47ffe050
 a = ABCDEFGHIJ
 kmalloc c=0x47ffe018 (reuse a?)
