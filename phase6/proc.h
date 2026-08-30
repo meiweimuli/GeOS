@@ -29,6 +29,7 @@ struct task_struct {
 #define TASK_RUNNABLE 1
 #define TASK_RUNNING 2
 #define TASK_ZOMBIE 3
+#define TASK_KILLED 4   /* 被杀但资源尚未回收（等 schedule 切走后由延迟队列回收） */
 
 void proc_init(void);
 int thread_create(void (*fn)(void));

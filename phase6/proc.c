@@ -25,7 +25,7 @@ typedef char fp_ctx_offset_ok[
     ((unsigned long)__builtin_offsetof(struct task_struct, fp_ctx) == 160) ? 1 : -1];
 
     /* 待回收的退出栈页链表：thread_exit 切走前记录，由下一位获得 CPU 者在切换完成后回收。
-      （Phase 6 中 kill_current_process 直接回收运行中栈，本链表为 kernel 线程路径保留） */
+      （内核线程 thread_start 路径用；用户线程的杀进程走下面的 zombie_q 延迟队列） */
 static unsigned long zombie_stacks = 0;
 
 void reap_zombie_stack(void) {
@@ -33,6 +33,47 @@ void reap_zombie_stack(void) {
         unsigned long s = zombie_stacks;
         zombie_stacks = *(unsigned long *)s;
         free_page(s);
+    }
+}
+
+    /* 杀进程延迟回收队列：
+       kill_current_process 不能当场释放"正在运行的 kstack / 正在使用的页表"——
+       free_page 会往被释放页首写 free 链表指针，若那页正是当前内核栈或 TTBR0 仍指向的
+       L0 页表，就踩坏了正在执行/翻译的页，任何 alloc 或 TLB miss 都会炸。
+       所以只登记、切走；等 schedule() 切到别的任务后（在别人栈上）再统一回收。
+       最多 MAX_TASKS 个任务，每个只登记一次，队列定长 8 足够。 */
+#define MAX_ZOMBIE_Q MAX_TASKS
+struct zombie_q_entry {
+    struct task_struct *t;      /* 被杀任务槽位（保持 KILLED 态，槽位不被复用） */
+    unsigned long kstack;       /* 其内核栈 */
+    unsigned long pg_dir;       /* 其用户页表 */
+    unsigned long fp_ctx;       /* 其浮点上下文页 */
+};
+static struct zombie_q_entry zombie_q[MAX_ZOMBIE_Q];
+static int zombie_q_n = 0;
+
+    /* 把被杀任务的资源移交队列（task 字段清零，避免被 wait/reap_task 二次释放） */
+static void queue_zombie_for_reap(struct task_struct *t) {
+    if (zombie_q_n >= MAX_ZOMBIE_Q) return;   /* 防御：理论上不会满 */
+    struct zombie_q_entry *e = &zombie_q[zombie_q_n++];
+    e->t = t;
+    e->kstack = t->kstack;
+    e->pg_dir = (unsigned long)t->pg_dir;
+    e->fp_ctx = t->fp_ctx;
+    t->kstack = 0; t->pg_dir = 0; t->fp_ctx = 0;
+}
+
+    /* 由 schedule() 在 cpu_switch_to 之后调用：此时已运行在被调度者的栈/页表上，
+       可以安全释放队列里所有被杀任务的资源，并把槽位置回 FREE。 */
+void reap_pending_zombies(void) {
+    while (zombie_q_n) {
+        struct zombie_q_entry *e = &zombie_q[0];
+        if (e->kstack) free_page(e->kstack);
+        if (e->pg_dir) free_user_pgdir((unsigned long *)e->pg_dir);
+        if (e->fp_ctx) free_page(e->fp_ctx);
+        e->t->state = TASK_FREE;   /* 槽位可复用（此前保持 KILLED，不会被抢先重用） */
+        for (int i = 1; i < zombie_q_n; i++) zombie_q[i - 1] = zombie_q[i];
+        zombie_q_n--;
     }
 }
 
@@ -90,7 +131,6 @@ static const unsigned char *find_prog(const char *name, unsigned int *len_out) {
       prog 为嵌入的 ELF 镜像，argv 为内核侧参数字符串数组（构造进初始用户栈） */
 int thread_create_user(const unsigned char *prog, unsigned int prog_len,
                        const char **argv) {
-    (void)prog_len;
     int id = -1;
     for (int i = 1; i < MAX_TASKS; i++) if (tasks[i].state == TASK_FREE) { id = i; break; }
     if (id < 0) return -1;
@@ -108,9 +148,9 @@ int thread_create_user(const unsigned char *prog, unsigned int prog_len,
     /* 映射用户栈页到 0x410000（EL0 RW），栈内容稍后由 build_user_stack 写入 */
     map_page(pgdir, USER_STACK_BASE, ustack, PTE_USER_RW);
 
-    /* 加载程序镜像（ELF 按 PT_LOAD 逐页映射到 0x400000 起） */
+    /* 加载程序镜像（ELF 按 PT_LOAD 逐页映射到 0x400000 起），prog_len 供越界检查 */
     unsigned long entry = 0;
-    if (elf_load(pgdir, prog, &entry) != 0 || !entry) {
+    if (elf_load(pgdir, prog, prog_len, &entry) != 0 || !entry) {
         free_page(kstack); free_page(ustack); free_page(fp);
         free_user_pgdir(pgdir);
         return -1;
@@ -152,7 +192,8 @@ static void exit_process(struct task_struct *t, int code) {
 }
 
     /* 共享回收辅助：释放 task 的 kstack/pg_dir/fp_ctx 并把槽位置为 FREE。
-      sys_wait 收割 ZOMBIE 子进程、kill_current_process 立即回收被杀进程都走这里。 */
+       sys_wait 收割 ZOMBIE 子进程走这里；被杀进程（TASK_KILLED）的资源已移交
+       zombie_q 延迟队列，reap_task 对其是空操作（字段已被清零），不会二次释放。 */
 void reap_task(struct task_struct *t) {
     if (t->kstack) free_page(t->kstack);
     if (t->pg_dir) free_user_pgdir(t->pg_dir);
@@ -170,15 +211,17 @@ void thread_exit(void) {
 }
 
     /* 用户态同步 fault 的杀进程入口：
-      打印 PID/PC/FAR/EC → 置 ZOMBIE+收养孤儿 → 立即回收资源 → 调度走。
-      回收的是"当前正在运行"的栈，分析过是安全的：schedule→cpu_switch_to
-      只读写静态 tasks[] 数组与目标栈，切走后本进程不再返回，旧栈不再被触碰。 */
+      打印 PID/PC/FAR/EC → 置 ZOMBIE+收养孤儿 → 登记延迟回收 → 调度走。
+      Bug 修复：不在此刻释放运行中的栈/页表（free 会踩坏正执行的栈与 TTBR0 指向的
+      L0），而是把资源移交 zombie_q，由 schedule() 切到别的任务后（reap_pending_zombies）
+      在安全上下文里统一回收。 */
 void kill_current_process(struct pt_regs *regs, unsigned long ec, unsigned long far) {
     kprintf("!!! User fault PID=%d PC=0x%x FAR=0x%x EC=0x%x !!!\n",
             current->tid, (int)regs->pc, (int)far, (int)ec);
     kprintf("!!! killing process %d, kernel keeps running\n", current->tid);
     exit_process(current, 128 + 11);   /* 教学：以"128+信号"风格模拟 SIGSEGV 死亡 */
-    reap_task(current);
+    current->state = TASK_KILLED;      /* wait 跳过该状态，仅由延迟队列置回 FREE */
+    queue_zombie_for_reap(current);    /* 资源移交队列，字段清零防二次释放 */
     irq_disable();
     schedule();
     while (1) {}
@@ -316,8 +359,8 @@ static int copy_argv_envp(const char **argv, const char **envp) {
 
     /* sys_execve：以新镜像替换当前进程，并把 argv/envp 传进新程序的初始栈。
       path 目前是嵌入程序的名字（P8 接 VFS 前的占位来源）。
-      失败（-EFAULT/-ENOENT/-ENOMEM）时旧镜像尽量保持不破坏：
-      所有用户参数拷贝都在替换镜像之前完成。 */
+      Bug 修复：新镜像先在"全新页表"里备好（含新栈页），任何失败（-EFAULT/-ENOENT/
+      -ENOMEM）都只销毁新页表，旧镜像原样保留；全部成功后才释放旧页表并切换 ttbr0。 */
 int sys_execve(struct pt_regs *regs, const char *path,
                const char **argv, const char **envp) {
     /* 1) 拷贝 path（用户字符串）到内核缓冲，用于查镜像 */
@@ -334,27 +377,35 @@ int sys_execve(struct pt_regs *regs, const char *path,
     /* 2) 拷贝 argv/envp 进内核缓冲（坏指针 → -EFAULT，此刻尚未动旧镜像） */
     if (copy_argv_envp(argv, envp) < 0) return -EFAULT;
 
-    /* 3) 丢弃旧镜像：释放代码页（0x400000..0x410000）与旧 brk 堆页，保留用户栈页 */
-    free_range_pages(current->pg_dir, USER_CODE_BASE, USER_STACK_BASE);
-    if (current->brk > current->brk_start)
-        free_range_pages(current->pg_dir, current->brk_start, current->brk);
+    /* 3) 在全新页表里准备新镜像与新栈：失败只释放 new_pgdir，旧现场不受影响 */
+    unsigned long *new_pgdir = create_user_pgdir();
+    if (!new_pgdir) return -ENOMEM;
+    unsigned long new_ustack = alloc_page();
+    if (!new_ustack) { free_user_pgdir(new_pgdir); return -ENOMEM; }
+    map_page(new_pgdir, USER_STACK_BASE, new_ustack, PTE_USER_RW);
+
+    unsigned long entry = 0;
+    if (elf_load(new_pgdir, newprog, new_len, &entry) != 0 || !entry) {
+        free_user_pgdir(new_pgdir);   /* 连带释放 new_ustack（已映射在 L3） */
+        return -ENOMEM;
+    }
+    unsigned long sp = build_user_stack(new_pgdir, kargv, kenvp);
+    if (!sp) { free_user_pgdir(new_pgdir); return -ENOMEM; }
+
+    /* 4) 全部就绪，才动旧现场：释放旧用户页（代码/栈/堆）与旧页表，换上新页表 */
+    free_user_pgdir(current->pg_dir);
+    current->pg_dir = new_pgdir;
+    current->ustack = new_ustack;
     current->brk_start = USER_HEAP_BASE;  /* 新镜像从干净堆开始 */
     current->brk = USER_HEAP_BASE;
-    /* 若栈页 PTE 被清（如首次加载），用 ustack 物理页重映射 */
-    if (!walk_user_pte(current->pg_dir, USER_STACK_BASE) && current->ustack)
-        map_page(current->pg_dir, USER_STACK_BASE, current->ustack, PTE_USER_RW);
 
-    /* 4) 加载新镜像到 0x400000 起 */
-    unsigned long entry = 0;
-    if (elf_load(current->pg_dir, newprog, &entry) != 0 || !entry) return -ENOMEM;
+    /* 5) 立即把 TTBR0 切到新页表并刷 TLB（此后 eret 进入新地址空间） */
+    __asm__ volatile("msr ttbr0_el1, %0; isb" :: "r"(new_pgdir));
+    __asm__ volatile("tlbi vmalle1; dsb sy; isb");
 
-    /* 5) 用新 argv/envp 构造初始栈，重设 pc/sp（经 syscall 返回路径 eret 进入新程序） */
-    unsigned long sp = build_user_stack(current->pg_dir, kargv, kenvp);
-    if (!sp) return -ENOMEM;
     regs->pc = entry;
     regs->sp = sp;
     regs->pstate = 0;
-    __asm__ volatile("tlbi vmalle1; dsb sy; isb");  /* 刷新 TLB 让新页表生效 */
     return 0;
 }
 
@@ -427,4 +478,9 @@ void schedule(void) {
         __asm__ volatile("tlbi vmalle1; dsb sy; isb");
     }
     cpu_switch_to(prev, next);
+    /* 从 cpu_switch_to 返回时，已运行在被调度任务（next）的栈/页表上——
+       此刻回收 kill 延迟队列里的被杀进程资源是安全的（不在被杀者的栈上）。
+       注意：若 next 是全新任务，cpu_switch_to 会跳去 ret_from_fork 而非回到这里，
+       那么延迟队列留到下一次切换回来时再回收（队列有界，不会泄漏）。 */
+    reap_pending_zombies();
 }
