@@ -5,7 +5,7 @@
 > 每个词条讲**通用机制原理**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 仅用于回查对照。
 > **不写 GeOS 具体实现**——逐行实现讲解见各 `phaseN.md`，阶段计划见 `openspec/changes/`。
 > **项目引用规范**：统一写 `phaseN/file[:line]`。跨多阶段演进的文件（`boot.S`、`mm.c`、`proc.c`、
-> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase7；内核部分与 phase6 相同）**为准；
+> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase8）**为准；
 > 仅当说明某特性首次引入的阶段时才用对应 phase（如 GIC 初始化 `phase2/gic.c`）。
 > 建议按 `basics` → `phase0` → … 顺序读源码，同时用本文档查词条。
 
@@ -1245,6 +1245,61 @@ BSS 边界由链接脚本导出符号（`__bss_start/__bss_end`）提供。
 自写 libc 应加 `-fno-builtin`，确保链接到自己的实现。
 回查：`phase7/user/mini_string.c:7`。
 
+## 5.10 文件系统（通用概念）
+
+用户程序要"按路径读文件、exec 程序"，内核需要一个文件子系统。
+本节讲通用机制：fd 与打开文件对象、VFS 的 ops 抽象、initramfs/cpio、exec-by-path、fstat/isatty。
+
+### 5.10.1 文件描述符与 file 对象
+进程的 `fd` 是小整数，索引一张**每进程 fd 表**；表中每项指向内核的**打开文件对象**
+（`struct file`），对象里才有读写偏移、后端指针与引用计数。
+关键区分：`fd` 是进程私有的"句柄"，`file` 对象可以被多个 fd / 多个进程共享。
+`fork` 的 Unix 语义：复制 fd 表，但**父子指向同一 file 对象**（共享偏移）；
+`close` 只是把 fd 槽置空并减引用计数，归零才释放对象。若做成"fork 深拷贝 file"，
+父子读同一文件会互相独立推进——那不是 Unix 语义。
+`0/1/2` 约定为标准输入/输出/错误，通常指向同一个终端字符设备。
+回查：`phase8/vfs.h:1`、`phase8/vfs.c:1`、`phase8/proc.h:1`。
+
+### 5.10.2 VFS 与 file_ops 抽象
+VFS（Virtual File System，虚拟文件系统）用统一的函数表隔离"上层系统调用"与
+"下层具体后端"：`file_ops = {read, write, lseek, fstat}`。
+`open` 根据路径选择后端并返回 file 对象；`read/write/...` 只调用 `file->ops`。
+这样 console 设备与只读归档文件可以共用同一套 open/read/write/close 代码；
+新增设备/文件系统只需实现一张 ops 表（Linux `file_operations` 的简化版）。
+设计要点：偏移放在 file 对象而非 fd 表；字符设备 `lseek` 返回 `-ESPIPE`；
+只读文件系统写操作返回 `-EROFS`。
+回查：`phase8/vfs.c:1`、`phase8/syscall.c:1`。
+
+### 5.10.3 initramfs 与 cpio newc 格式
+initramfs（initial RAM filesystem，初始内存文件系统）是启动时随内核加载的只读归档。
+cpio 的 `newc` 格式是纯 ASCII 头 + 原始数据：
+110 字节头 = 6 字节 magic `070701` + 13 个 **8 字符十六进制**字段
+（ino/mode/uid/gid/nlink/mtime/filesize/dev*/namesize/check）；
+随后是名字（namesize 含 NUL），4 字节对齐后是文件数据，再 4 字节对齐进入下一项；
+名字 `TRAILER!!!` 表示结束。
+解析要点：hex 字段要自己转换；所有 offset/length 必须做上界检查；
+只收常规文件时用 `mode & S_IFMT`。归档里的路径可带或不带前导 `/`，
+查找层应做归一化。构建侧用真实 `cpio -o -H newc` 生成，便于与通用工具互验。
+回查：`phase8/initramfs.c:1`、`phase8/tools/mkinitramfs.py:1`。
+
+### 5.10.4 exec-by-path
+`execve(path, argv, envp)` 的 path 应由 VFS 解析：先把用户路径拷进内核，
+查文件系统得到 ELF 字节源（地址+长度），再交给 ELF 加载器。
+加载器只应依赖"字节源"，而不是某个全局数组——这样"程序从文件来"才成立。
+工程上常保留一个嵌入数组作为引导回退（initramfs 尚未就绪/损坏时使用），
+但主路径必须是文件系统。exec 成功后新镜像替换当前进程，fd 表按 Unix 语义默认保留
+（本教学实现也在 exec 时保留 fd，仅重置堆）。
+回查：`phase8/proc.c:1`（`sys_execve`）。
+
+### 5.10.5 fstat / isatty 约定
+`fstat` 返回最小元数据：`st_mode`（类型+权限）与 `st_size`。
+POSIX 类型位：`S_IFCHR=0020000`（字符设备）、`S_IFREG=0100000`（常规文件）；
+判断 tty 就是 `(st_mode & S_IFMT) == S_IFCHR`。
+`isatty(fd)` 不是系统调用，而是 libc 用 `fstat` 组合出来的；
+它决定 stdio 是否可采用行缓冲。用户/内核的 `struct stat` 布局必须一致，
+否则 `copy_to_user` 后字段错位。
+回查：`phase8/vfs.h:1`、`phase8/user/mini_syscall.c:1`。
+
 # 第 6 章 QEMU
 
 ## 6.1 常用命令
@@ -1486,7 +1541,7 @@ aarch64-elf-gdb kernel.elf
 
 # 第 9 章 阅读路线与速查索引
 
-按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7`。
+按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7` → `phase8`。
 每阶段先读对应 `phaseN.md`（有差异表与运行命令），代码注释逐行读，遇到不懂的词条回本文档。
 
 | 想搞懂 | 看这里 |
@@ -1506,6 +1561,7 @@ aarch64-elf-gdb kernel.elf
 | 系统调用 ABI | 5.5 + `phase5/syscall.c`、`phase5/kernel.c` |
 | 用户态地基（异常隔离/初始栈 ABI/execve 传参/FPU/brk/copy_from_user/负 errno） | 5.8 + `phase6` 各文件 |
 | 用户侧 C 库（crt0/errno 契约/printf/空闲链表 malloc/string/静态库嵌入） | 5.9 + `phase7/user` 各文件 |
+| 文件系统（fd 与 file 对象/VFS ops/cpio newc/exec-by-path/fstat 与 isatty） | 5.10 + `phase8` 各文件 |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
 | 编译链接 | 第 7 章 + `phase5/Makefile`、`phase5/linker.ld` |
