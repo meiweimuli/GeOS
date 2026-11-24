@@ -5,7 +5,7 @@
 > 每个词条讲**通用机制原理**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 仅用于回查对照。
 > **不写 GeOS 具体实现**——逐行实现讲解见各 `phaseN.md`，阶段计划见 `openspec/changes/`。
 > **项目引用规范**：统一写 `phaseN/file[:line]`。跨多阶段演进的文件（`boot.S`、`mm.c`、`proc.c`、
-> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase8）**为准；
+> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase9）**为准；
 > 仅当说明某特性首次引入的阶段时才用对应 phase（如 GIC 初始化 `phase2/gic.c`）。
 > 建议按 `basics` → `phase0` → … 顺序读源码，同时用本文档查词条。
 
@@ -1300,6 +1300,63 @@ POSIX 类型位：`S_IFCHR=0020000`（字符设备）、`S_IFREG=0100000`（常�
 否则 `copy_to_user` 后字段错位。
 回查：`phase8/vfs.h:1`、`phase8/user/mini_syscall.c:1`。
 
+## 5.11 信号机制（通用概念）
+
+信号是"异常/事件"与"进程上下文"的交汇：内核不能直接调用用户函数，只能
+**保存现场 → 改 PC 指向 handler → eret**；handler 返回后再由内核恢复现场。
+本节讲 pending/mask/handler、递达点、信号帧与 trampoline、默认动作与 fault 映射。
+
+### 5.11.1 pending / mask / handler 三元组
+每个进程维护三样东西：
+- **pending**：已发送但尚未处理的信号集合（位图，1<<signum）；
+- **mask**（信号屏蔽字）：暂时不递达的信号集合；
+- **handler 表**：每个信号的处置——默认动作（SIG_DFL）、忽略（SIG_IGN）或用户函数地址。
+发送信号（`kill`/`raise`/fault）只做 `pending |= bit`，不立即跳转；
+递达（delivery）发生在安全时机：`pending & ~mask` 非空时。
+`SIGKILL`（杀进程）与 `SIGSTOP`（暂停）必须**不可捕获、不可屏蔽**：
+安装 handler 返回错误，mask 中对应位强制为 0。
+回查：`phase9/signal.h:1`、`phase9/signal.c:1`、`phase9/proc.h:1`。
+
+### 5.11.2 递达点与异步语义
+信号是异步事件，但内核只能在"确定可以安全改写用户现场"的点递达：
+① 系统调用返回用户态前；② 中断返回用户态前；③ 调度切入用户任务时。
+这些点的共同特征：内核栈上有完整的 `pt_regs`，且即将 `eret` 到 EL0。
+在任意内核调用栈深处直接跳 handler 是危险的（现场不完整、栈不可控）。
+教学内核只在返回 EL0 前统一检查，因此"发送"到"处理"之间可能有一个时间窗；
+真实内核还会在更多抢占点检查，但原则相同。
+回查：`phase9/vectors.S:1`（`common_sync_el0`/`common_irq_el0`/`ret_from_fork`）。
+
+### 5.11.3 信号帧与 trampoline
+handler 必须"进得去、回得来"：
+1. 在**用户栈**上压一个 `sigframe`：保存完整 `pt_regs`、signum、旧 mask；
+2. 把 trapframe 的 `pc` 改成 handler 地址、`sp` 改成帧底（16B 对齐）、
+   `x0=signum`、`x30=返回桩`；
+3. `eret` 进 handler；handler 按 AAPCS64 正常执行；
+4. handler `ret` 到 **trampoline**（一小段用户代码：`mov x8,#sigreturn; svc #0`）；
+5. 内核 `sigreturn` 从帧恢复全部寄存器与 mask，再 `eret` 回被中断点。
+为什么返回地址要指向用户态 trampoline：handler 是用户函数，必须按用户 ABI 返回；
+用 LR 把控制流交给"发 sigreturn 的桩"是最小且贴近 Linux `rt_sigframe` 的做法。
+帧里存旧 mask 是为了 handler 结束后恢复屏蔽字（handler 期间通常自动屏蔽自身）。
+回查：`phase9/signal.c:1`（`deliver_frame`/`sys_sigreturn`）、
+`phase9/user/mini_syscall.S:1`（`__sigreturn_trampoline`）。
+
+### 5.11.4 默认动作与可捕获性
+默认动作表决定 handler 为 SIG_DFL 时的行为：终止（SEGV/ILL/FPE/INT/TERM/USR*）、
+暂停（STOP）、忽略（CONT/CHLD）。可捕获性规则：
+- `SIGKILL`/`SIGSTOP`：不可捕获、不可屏蔽，永远生效；
+- 其余信号可装 handler、可屏蔽、可忽略。
+屏蔽只是延迟，不是丢弃：信号保持 pending，解除屏蔽后在下一个递达点处理。
+回查：`phase9/signal.c:1`（`default_action`/`signal_deliver`）。
+
+### 5.11.5 fault 与信号的关系
+用户态同步异常（指令/数据 abort）在真实系统中会转成信号（如 SIGSEGV/SIGBUS），
+而不是简单"杀进程"：程序可以安装 handler 做清理/恢复。
+实现要点：fault 分支只负责 `pending |= SIGSEGV`；
+真正的终止/递达交给统一的信号路径。若恢复点仍是故障指令，会再次 fault，
+因此教学实现会对 fault 递达的帧做 `pc += 4`（跳过故障指令）；
+真实程序通常用 `sigsetjmp/longjmp` 或修改 ucontext 指定安全恢复点。
+回查：`phase9/kernel.c:1`（`handle_exception`）。
+
 # 第 6 章 QEMU
 
 ## 6.1 常用命令
@@ -1541,7 +1598,7 @@ aarch64-elf-gdb kernel.elf
 
 # 第 9 章 阅读路线与速查索引
 
-按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7` → `phase8`。
+按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7` → `phase8` → `phase9`。
 每阶段先读对应 `phaseN.md`（有差异表与运行命令），代码注释逐行读，遇到不懂的词条回本文档。
 
 | 想搞懂 | 看这里 |
@@ -1562,6 +1619,7 @@ aarch64-elf-gdb kernel.elf
 | 用户态地基（异常隔离/初始栈 ABI/execve 传参/FPU/brk/copy_from_user/负 errno） | 5.8 + `phase6` 各文件 |
 | 用户侧 C 库（crt0/errno 契约/printf/空闲链表 malloc/string/静态库嵌入） | 5.9 + `phase7/user` 各文件 |
 | 文件系统（fd 与 file 对象/VFS ops/cpio newc/exec-by-path/fstat 与 isatty） | 5.10 + `phase8` 各文件 |
+| 信号（pending/mask/handler/递达点/信号帧与 trampoline/默认动作/fault→信号） | 5.11 + `phase9` 各文件 |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
 | 编译链接 | 第 7 章 + `phase5/Makefile`、`phase5/linker.ld` |
