@@ -5,8 +5,8 @@
 > 每个词条讲**通用机制原理**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 仅用于回查对照。
 > **不写 GeOS 具体实现**——逐行实现讲解见各 `phaseN.md`，阶段计划见 `openspec/changes/`。
 > **项目引用规范**：统一写 `phaseN/file[:line]`。跨多阶段演进的文件（`boot.S`、`mm.c`、`proc.c`、
-> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase5）**为准；仅当说明某特性
-> 首次引入的阶段时才用对应 phase（如 GIC 初始化 `phase2/gic.c`）。
+> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase7；内核部分与 phase6 相同）**为准；
+> 仅当说明某特性首次引入的阶段时才用对应 phase（如 GIC 初始化 `phase2/gic.c`）。
 > 建议按 `basics` → `phase0` → … 顺序读源码，同时用本文档查词条。
 
 ---
@@ -1199,6 +1199,52 @@ syscall 分发从 `switch` 改为查表（C99 指定初始化器），越界/未
 依赖这些寄存器（如系统调用内联进程序），返回后行为即错。
 正确做法：用临时寄存器写系统寄存器后，**最后**从栈重新载入用户相应寄存器。
 
+## 5.9 用户侧 C 库（通用概念）
+
+用户程序要写 `printf/malloc/strlen` 而不是裸 `svc`，需要一个最小 C 库。
+它不是"内核的一部分"，而是**与内核 ABI 对接的用户态运行库**；本节讲通用机制。
+
+### 5.9.1 crt0：C 运行时启动
+`crt0`（C runtime startup，C 运行时启动例程）是链接器入口 `_start`，职责固定：
+① 从内核构造的初始栈取 `argc/argv`；② **清零 `.bss`**（C 标准要求未初始化全局为 0，
+内核不保证）；③ 调 `main(argc, argv)`；④ 用 `main` 返回值调 `exit`。
+为什么必须自己清 BSS：ELF 加载器通常只保证 `p_filesz` 内的文件字节，`p_memsz`
+多出的零填充依赖页分配清零——但这是**内核实现细节**，可移植的程序启动代码不能依赖它。
+BSS 边界由链接脚本导出符号（`__bss_start/__bss_end`）提供。
+回查：`phase7/user/mini_crt0.S:1`、`phase7/user/user.ld:1`。
+
+### 5.9.2 系统调用封装与 errno 契约
+用户库提供两类入口：**裸 `syscall(n, a0..a3)`**（寄存器映射：x8=号，x0..x3=参数，
+`svc #0`）与**带类型 wrapper**（`write/brk/exit...`）。契约在 wrapper 统一落实：
+内核返回负 errno → `errno = -ret; return -1`；成功原样返回。
+为什么分两层：`syscall` 保持 ABI 中立（可测、可扩展），wrapper 才承担 POSIX 语义；
+所有 wrapper 共用一个翻译函数，避免各处漏判。`exit` 必须 `noreturn`（内核置僵尸并切走）。
+回查：`phase7/user/mini_syscall.S:1`、`phase7/user/mini_syscall.c:12`。
+
+### 5.9.3 printf：格式化到缓冲再输出
+最小 `vsnprintf` 的核心是"输出游标"：**计数永远递增**（返回值语义是"本应写多少"），
+只有空间足够才真正落字节，最后强写 NUL。数字转换先逆序进小缓冲（取模得低位），
+再按 符号→前缀→零填充→数字 的顺序输出；宽度对齐分左/右与 `0` 填充。
+关键陷阱：`va_arg` 的类型必须与提升规则一致（`%d` 取 `int`、`%u/%x` 取 `unsigned int`、
+`%p` 取 `void*`）；统一按 `long` 取会在小端栈上读错位。
+无缓冲 `printf` = 格式化到栈缓冲 + 一次 `write(1,...)`；缓冲/文件属 VFS 层。
+回查：`phase7/user/mini_stdio.c:54`、`phase7/user/mini_stdio.c:27`。
+
+### 5.9.4 malloc：空闲链表算法
+基于 `brk`（调整堆顶）的显式空闲链表：块头 `{size,next,free}`，数据区 8 字节对齐。
+`malloc` 首次适配；剩余空间够"头 + 最小数据"才分裂；`free` 置空闲并向后合并相邻块。
+`calloc` = malloc + 清零（先做乘法溢出检查）；`realloc` 原块够大就原地复用，
+否则 malloc + memcpy + free。为什么不用纯 bump：没有 free 复用会很快耗尽堆。
+为什么只向后合并：链表按地址递增，向后合并已能收敛碎片，实现简单。
+回查：`phase7/user/mini_stdlib.c:24`、`phase7/user/mini_stdlib.c:50`、`phase7/user/mini_stdlib.c:75`。
+
+### 5.9.5 string 惯用法
+`strlen` 数到 NUL；`strcmp/strncmp` 比较必须转 `unsigned char`（`char` 符号性由实现定义，
+直接相减会翻转非 ASCII 字节的大小关系）；`memcpy` 要求不重叠，`memmove` 按
+`dst<src` 正向、否则反向复制以支持重叠。这些函数常被编译器内建优化，
+自写 libc 应加 `-fno-builtin`，确保链接到自己的实现。
+回查：`phase7/user/mini_string.c:7`。
+
 # 第 6 章 QEMU
 
 ## 6.1 常用命令
@@ -1440,7 +1486,7 @@ aarch64-elf-gdb kernel.elf
 
 # 第 9 章 阅读路线与速查索引
 
-按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5`。
+按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7`。
 每阶段先读对应 `phaseN.md`（有差异表与运行命令），代码注释逐行读，遇到不懂的词条回本文档。
 
 | 想搞懂 | 看这里 |
@@ -1459,6 +1505,7 @@ aarch64-elf-gdb kernel.elf
 | 进程/fork/exec/wait | 5.4 + `phase5/proc.c` |
 | 系统调用 ABI | 5.5 + `phase5/syscall.c`、`phase5/kernel.c` |
 | 用户态地基（异常隔离/初始栈 ABI/execve 传参/FPU/brk/copy_from_user/负 errno） | 5.8 + `phase6` 各文件 |
+| 用户侧 C 库（crt0/errno 契约/printf/空闲链表 malloc/string/静态库嵌入） | 5.9 + `phase7/user` 各文件 |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
 | 编译链接 | 第 7 章 + `phase5/Makefile`、`phase5/linker.ld` |

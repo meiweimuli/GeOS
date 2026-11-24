@@ -1,0 +1,61 @@
+#pragma once
+#include "pt_regs.h"
+    /* proc.h — 进程控制块与调度（fork/execve/wait + 用户态地基） */
+
+struct cpu_context {
+    unsigned long x19, x20, x21, x22, x23, x24, x25, x26, x27, x28;
+    unsigned long fp;
+    unsigned long sp;
+    unsigned long pc;
+};
+
+struct task_struct {
+    struct cpu_context cpu_context;  /* 0x00 起，104 字节（13×8） */
+    int state;                       /* 0x68 */
+    int tid;                         /* 0x6c */
+    int parent_tid;                  /* 0x70 */
+    int exit_code;                   /* 0x74 */
+    unsigned long kstack;            /* 0x78 内核栈 */
+    unsigned long ustack;            /* 0x80 用户栈物理页 */
+    unsigned long *pg_dir;           /* 0x88 用户页表（NULL=内核线程） */
+    unsigned long brk_start;         /* 0x90 堆起始（只增不减的界限） */
+    unsigned long brk;               /* 0x98 当前程序断点 */
+    unsigned long fp_ctx;            /* 0xa0 浮点上下文页（物理地址，0=无） */
+};
+    /* 注意：fp_ctx 必须位于偏移 0xa0，sched.S 中 FP_CTX_OFF=160 与其一致，
+       proc.c 里有编译期校验（offsetof）。改字段顺序需同步改 sched.S。 */
+
+#define TASK_FREE 0
+#define TASK_RUNNABLE 1
+#define TASK_RUNNING 2
+#define TASK_ZOMBIE 3
+#define TASK_KILLED 4   /* 被杀但资源尚未回收（等 schedule 切走后由延迟队列回收） */
+
+void proc_init(void);
+int thread_create(void (*fn)(void));
+int thread_create_user(const unsigned char *prog, unsigned int prog_len,
+                       const char **argv);
+int sys_fork(struct pt_regs *regs);
+int sys_execve(struct pt_regs *regs, const char *path,
+               const char **argv, const char **envp);
+int sys_wait(struct pt_regs *regs, int *status);
+int sys_exit(int code);
+long sys_brk(unsigned long addr);
+void schedule(void);
+void thread_yield(void);
+void thread_exit(void);
+
+    /* 用户态同步 fault 的杀进程入口：打印现场 → 回收资源 → 调度走 */
+void kill_current_process(struct pt_regs *regs, unsigned long ec, unsigned long far);
+
+    /* 共享回收辅助：释放 task 的 kstack/pg_dir/fp_ctx，槽位置为 FREE */
+void reap_task(struct task_struct *t);
+
+extern struct task_struct *current;
+
+void cpu_switch_to(struct task_struct *prev, struct task_struct *next);
+void thread_start(void);
+void ret_from_fork(void);
+
+    /* 由 sched.S 调用：回收上一个退出线程的栈 */
+void reap_zombie_stack(void);
