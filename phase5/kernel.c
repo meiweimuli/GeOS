@@ -20,14 +20,10 @@ void handle_exception(struct pt_regs *regs, int type) {
     while (1) {}   /* 非 SVC 异常：打印后停机 */
 }
 
-static long raw_syscall(long n, long a0, long a1, long a2) {
-    register long x8 asm("x8") = n;
-    register long x0 asm("x0") = a0;
-    register long x1 asm("x1") = a1;
-    register long x2 asm("x2") = a2;
-    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
-    return x0;
-}
+    /* 只声明、不在此定义：定义必须放在 init_user 之后（原因见定义处注释）。
+       若定义在 init_user 之前，-O0 不内联时 `bl raw_syscall` 是向回跳，
+       复制到用户页后会落到 0x3fffd0（未映射）触发 prefetch abort。 */
+static long raw_syscall(long n, long a0, long a1, long a2);
 
     /* 运行于 EL0 的 Init 进程（PID 1）。
    教学技巧：字符串在栈上逐字节构造（不用 .rodata 字符串字面量），
@@ -57,6 +53,20 @@ void init_user(void) {
             for (volatile long i = 0; i < 800000; i++);   /* 忙等让出 CPU 节奏 */
         }
     }
+}
+
+    /* raw_syscall 必须紧跟在 init_user 之后定义：
+       thread_create_user 把 init_user 起始的 4KB 原样复制到用户页 0x400000，
+       用户态执行 init_user 里的 `bl raw_syscall` 时，目标也必须落在这一页内；
+       源码相邻 → .text 相邻 → 相对分支偏移保持不变，复制后仍能命中。
+       （-O2 时该函数会被内联，掩盖了这一布局依赖；-O0 必须靠顺序保证。） */
+static long raw_syscall(long n, long a0, long a1, long a2) {
+    register long x8 asm("x8") = n;      /* x8：AArch64 syscall 号约定（同 Linux） */
+    register long x0 asm("x0") = a0;     /* x0~x2：前三个系统调用参数 */
+    register long x1 asm("x1") = a1;
+    register long x2 asm("x2") = a2;
+    asm volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");  /* 陷入 EL1，返回时 x0=结果 */
+    return x0;                           /* 负值为 -errno（phase5 约定） */
 }
 
 void kernel_main(unsigned long dtb) {

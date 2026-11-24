@@ -57,6 +57,11 @@ msr cntv_ctl_el0, 1;            /* bit0 使能（ISTATUS 到 0 时置位） */
 
 本阶段 IRQ 处理需 `RESTORE+eret` 折返，入口体积逼近 128B 上限。为稳健，改为每入口仅 `mov x1,#slot; b common_*`（8 字节），真正大段 `SAVE/RESTORE` 在表外桩，桩内 `ldr x1,[sp,#8]` 回取槽位号，保证 `type 0..15` 不丢失。定时器中断来自内核 `EL1h`（用 SP_EL1），走 0x280 槽（slot 5，`b common_irq`）。
 
+> **已知局限（本阶段故意保留，phase6 修复）**：寄存器现场**不是完全保真**。
+> ① 入口桩 `mov x1, #slot`（`phase2/vectors.S:63-78`）在 `SAVE_REGS` **之前**就占用了 x1，因此落栈的 `[sp,#8]` 是槽位号而非被中断代码的原 x1——`handle_exception` 打印的 `regs->x[1]` 与真实值不符（同步异常直接 `b .` 停机，只影响 dump 可信度）。
+> ② `RESTORE_REGS` 末尾用 `ldp x1,x2,[sp,#256]` 装 ELR/SPSR 并写系统寄存器后未重载（`phase2/vectors.S:52-54`），故 IRQ 折返时 x1=被中断的 PC、x2=被中断的 PSTATE。
+> 本阶段只有 EL1 忙等循环，编译器虽视 x1/x2 为临时寄存器，但被破坏后仅可能让 `loop % 2000000` 的节奏抖动，不会表现为可见故障；因此按"每个 phase 是历史快照"的惯例不回填，修复放在 `phase6/vectors.S:80-84`（`phase6.md` §4.4）。
+
 ---
 
 ## 4. Boot 放行计数器
@@ -69,36 +74,36 @@ msr cntv_ctl_el0, 1;            /* bit0 使能（ISTATUS 到 0 时置位） */
 
 ### Windows (PowerShell / CMD)
 ```powershell
-aarch64-elf-as boot.S -o boot.o
-aarch64-elf-as vectors.S -o vectors.o
-aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o kernel.o -lgcc
+aarch64-elf-gcc -g -c boot.S -o boot.o
+aarch64-elf-gcc -g -c vectors.S -o vectors.o
+aarch64-elf-gcc -c uart.c -o uart.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
 
 ### macOS / Linux
 ```bash
-aarch64-elf-as boot.S -o boot.o
-aarch64-elf-as vectors.S -o vectors.o
-aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o kernel.o -lgcc
+aarch64-elf-gcc -g -c boot.S -o boot.o
+aarch64-elf-gcc -g -c vectors.S -o vectors.o
+aarch64-elf-gcc -c uart.c -o uart.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```

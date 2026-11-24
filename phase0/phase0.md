@@ -241,20 +241,20 @@ void handle_exception(struct pt_regs *regs, int type) {
 
 ### Windows (PowerShell / CMD)
 ```powershell
-aarch64-elf-as boot.S -o boot.o
-aarch64-elf-as vectors.S -o vectors.o
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o kernel.o -lgcc
+aarch64-elf-gcc -g -c boot.S -o boot.o
+aarch64-elf-gcc -g -c vectors.S -o vectors.o
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
 
 ### macOS / Linux
 ```bash
-aarch64-elf-as boot.S -o boot.o
-aarch64-elf-as vectors.S -o vectors.o
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o kernel.o -lgcc
+aarch64-elf-gcc -g -c boot.S -o boot.o
+aarch64-elf-gcc -g -c vectors.S -o vectors.o
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 # 后台定时结束（macOS 无 timeout）

@@ -5,8 +5,9 @@ LD     := $(CROSS)gcc
 OBJCOPY:= $(CROSS)objcopy
 QEMU   := qemu-system-aarch64
 
-CFLAGS  := -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-LDFLAGS := -T linker.ld -ffreestanding -nostdlib -lgcc
+CFLAGS  := -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+ASFLAGS := -g
+LDFLAGS := -g -T linker.ld -ffreestanding -nostdlib -lgcc
 
 TARGET_ELF := kernel.elf
 TARGET_BIN := kernel.bin
@@ -24,12 +25,15 @@ $(TARGET_BIN): $(TARGET_ELF)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 %.o: %.S
-	$(AS) $< -o $@
+	$(CC) $(ASFLAGS) -c $< -o $@
 
 qemu: $(TARGET_BIN)
 	$(QEMU) -M virt -cpu cortex-a53 -nographic -kernel $(TARGET_BIN)
 
+qemugdb: $(TARGET_BIN)
+	$(QEMU) -M virt -cpu cortex-a53 -nographic -kernel $(TARGET_BIN) -S -s
+
 clean:
 	rm -f $(OBJS) $(TARGET_ELF) $(TARGET_BIN)
 
-.PHONY: all qemu clean
+.PHONY: all qemu qemugdb clean

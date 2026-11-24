@@ -74,6 +74,7 @@ void map_page(unsigned long *pg_dir, unsigned long vaddr,
 
 > **exec 栈保留**：`sys_exec` 只清 `0x400000` 代码页的 PTE，不动 `0x410000` 栈页；若栈 PTE 已被清（如首次加载），用 `current->ustack` 重映射。这样新程序一进来 `regs->sp=0x410000+4096` 即可压栈，不会因栈未映射而 fault。
 > **分配回滚**：`sys_fork` 复制两页途中任一 `alloc_page` 失败，会回滚已复制的页并释放 `kstack`/`pgdir` 再返回 -1。
+> **Init 代码的 4KB 布局约束**：`thread_create_user` 把 `init_user` 起始的 4KB 原样复制到 `0x400000`，因此 `init_user` 调用的函数也必须落在这一页内（相对分支偏移复制后保持不变）。`raw_syscall` 定义在 `init_user` **之后**，二者在 `.text` 相邻；-O2 时 `raw_syscall` 被内联，掩盖了该依赖，-O0（调试构建）不内联，若把定义放在前面，`bl` 会向回跳到复制页外的 `0x3fffd0` 触发 prefetch abort。
 
 ---
 
@@ -81,54 +82,54 @@ void map_page(unsigned long *pg_dir, unsigned long vaddr,
 
 ### Windows (PowerShell / CMD)
 ```powershell
-aarch64-elf-as user_exec.S -o user_exec.o
+aarch64-elf-gcc -g -c user_exec.S -o user_exec.o
 aarch64-elf-ld -Ttext 0x400000 user_exec.o -o user_exec.elf
 aarch64-elf-objcopy -O binary user_exec.elf user_exec.bin
 python -c "import pathlib; d=pathlib.Path('user_exec.bin').read_bytes(); open('user_elf.h','w').write('extern unsigned char user2_elf[];\nextern unsigned int user2_elf_len;\n'); open('user_elf.c','w').write('unsigned char user2_elf[] = {'+','.join(hex(b) for b in d)+'};\nunsigned int user2_elf_len = '+str(len(d))+';\n')"
-aarch64-elf-as boot.S -o boot.o
-aarch64-elf-as vectors.S -o vectors.o
-aarch64-elf-as sched.S -o sched.o
-aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c proc.c -o proc.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c syscall.c -o syscall.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c elf.c -o elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c user_elf.c -o user_elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o syscall.o elf.o user_elf.o kernel.o -lgcc
+aarch64-elf-gcc -g -c boot.S -o boot.o
+aarch64-elf-gcc -g -c vectors.S -o vectors.o
+aarch64-elf-gcc -g -c sched.S -o sched.o
+aarch64-elf-gcc -c uart.c -o uart.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c proc.c -o proc.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c syscall.c -o syscall.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c elf.c -o elf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c user_elf.c -o user_elf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o syscall.o elf.o user_elf.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
 
 ### macOS / Linux
 ```bash
-aarch64-elf-as user_exec.S -o user_exec.o
+aarch64-elf-gcc -g -c user_exec.S -o user_exec.o
 aarch64-elf-ld -Ttext 0x400000 user_exec.o -o user_exec.elf
 aarch64-elf-objcopy -O binary user_exec.elf user_exec.bin
 python3 -c "import pathlib; d=pathlib.Path('user_exec.bin').read_bytes(); open('user_elf.h','w').write('extern unsigned char user2_elf[];\nextern unsigned int user2_elf_len;\n'); open('user_elf.c','w').write('unsigned char user2_elf[] = {'+','.join(hex(b) for b in d)+'};\nunsigned int user2_elf_len = '+str(len(d))+';\n')"
-aarch64-elf-as boot.S -o boot.o
-aarch64-elf-as vectors.S -o vectors.o
-aarch64-elf-as sched.S -o sched.o
-aarch64-elf-gcc -c uart.c -o uart.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kprintf.c -o kprintf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c dtb.c -o dtb.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c mm.c -o mm.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c heap.c -o heap.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c gic.c -o gic.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c timer.c -o timer.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c irq.c -o irq.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c proc.c -o proc.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c syscall.c -o syscall.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c elf.c -o elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c user_elf.c -o user_elf.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o syscall.o elf.o user_elf.o kernel.o -lgcc
+aarch64-elf-gcc -g -c boot.S -o boot.o
+aarch64-elf-gcc -g -c vectors.S -o vectors.o
+aarch64-elf-gcc -g -c sched.S -o sched.o
+aarch64-elf-gcc -c uart.c -o uart.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kprintf.c -o kprintf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c dtb.c -o dtb.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c mm.c -o mm.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c heap.c -o heap.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c gic.c -o gic.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c timer.c -o timer.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c irq.c -o irq.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c proc.c -o proc.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c syscall.c -o syscall.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c elf.c -o elf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c user_elf.c -o user_elf.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o vectors.o sched.o uart.o kprintf.o dtb.o mm.o heap.o gic.o timer.o irq.o proc.o syscall.o elf.o user_elf.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```

@@ -669,11 +669,12 @@ ret_from_fork:
 ```make
     # 内核编译：保持 -mgeneral-regs-only（内核永不使用浮点/SIMD 寄存器，
     # 这样上下文切换只需保存用户任务自己的 FP 现场，见 sched.S）
-CFLAGS  := -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-LDFLAGS := -T linker.ld -ffreestanding -nostdlib -lgcc
+CFLAGS  := -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+ASFLAGS := -g
+LDFLAGS := -g -T linker.ld -ffreestanding -nostdlib -lgcc
 
     # 用户程序编译：放开浮点（Phase 6 要求 EL0 能真正算浮点）
-UCFLAGS := -std=gnu99 -ffreestanding -O2 -Wall -Wextra
+UCFLAGS := -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra
 ```
 
 - 内核若用 FP，编译器会在任意地方偷偷生成 NEON 指令，那么切走时的 FP 寄存器就
@@ -1182,11 +1183,11 @@ extern unsigned int prog_float_len;
 /* user_elf.c — 三个演示程序的 ELF 镜像（字节数组），由 tools/regen_user.py 生成。
    内容就是 user/*.elf 的原始字节，交给内核的 elf_load 逐 PT_LOAD 加载。 */
 unsigned char prog_hello[] = {0x7f,0x45,0x4c,0x46, ...};  /* 共 prog_hello_len 字节 */
-unsigned int prog_hello_len = 7184;
+unsigned int prog_hello_len = 10520;
 unsigned char prog_crash[] = {0x7f,0x45,0x4c,0x46, ...};
-unsigned int prog_crash_len = 5368;
+unsigned int prog_crash_len = 8192;
 unsigned char prog_float[] = {0x7f,0x45,0x4c,0x46, ...};
-unsigned int prog_float_len = 6344;
+unsigned int prog_float_len = 9016;
 ```
 
 - 为什么嵌入而非从"文件系统"加载：P6 还没有 VFS（P8 才有），"跑真程序"的最短路径
@@ -1204,11 +1205,12 @@ OBJCOPY:= $(CROSS)objcopy
 QEMU   := qemu-system-aarch64
 
     # 内核编译：保持 -mgeneral-regs-only（内核永不使用浮点/SIMD 寄存器）
-CFLAGS  := -std=gnu99 -ffreestanding -O2 -Wall -Wextra -mgeneral-regs-only
-LDFLAGS := -T linker.ld -ffreestanding -nostdlib -lgcc
+CFLAGS  := -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra -mgeneral-regs-only
+ASFLAGS := -g
+LDFLAGS := -g -T linker.ld -ffreestanding -nostdlib -lgcc
 
     # 用户程序编译：放开浮点（Phase 6 要求 EL0 能真正算浮点）
-UCFLAGS := -std=gnu99 -ffreestanding -O2 -Wall -Wextra
+UCFLAGS := -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra
 
 TARGET_ELF := kernel.elf
 TARGET_BIN := kernel.bin
@@ -1222,7 +1224,7 @@ all: $(TARGET_BIN)
     # 用户程序编译规则：crt0（_start）+ 各自的 C 源，链接到 0x400000。
     # -z max-page-size=4096：防止默认 64KB 页对齐在 ELF 里留大空洞
 user/%.elf: user/%.c user/crt0.S user/geos.h user/user.ld
-	$(AS) user/crt0.S -o user/crt0.o
+	$(CC) $(ASFLAGS) -c user/crt0.S -o user/crt0.o
 	$(CC) $(UCFLAGS) -c $< -o user/$*.o
 	$(LD) -T user/user.ld -z max-page-size=4096 -ffreestanding -nostdlib user/crt0.o user/$*.o -o $@ -lgcc
 
@@ -1243,15 +1245,18 @@ $(TARGET_BIN): $(TARGET_ELF)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 %.o: %.S
-	$(AS) $< -o $@
+	$(CC) $(ASFLAGS) -c $< -o $@
 
 qemu: $(TARGET_BIN)
 	$(QEMU) -M virt -cpu cortex-a53 -nographic -kernel $(TARGET_BIN)
 
+qemugdb: $(TARGET_BIN)
+	$(QEMU) -M virt -cpu cortex-a53 -nographic -kernel $(TARGET_BIN) -S -s
+
 clean:
 	rm -f $(OBJS) $(TARGET_ELF) $(TARGET_BIN) user/crt0.o user/hello-args.o user/crash.o user/float.o $(USER_PROGS)
 
-.PHONY: all qemu clean regen-user
+.PHONY: all qemu qemugdb clean regen-user
 ```
 
 ### 6.9 `kernel.c kernel_main`：创建四个演示进程

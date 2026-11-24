@@ -135,9 +135,9 @@ void uart_print(const char *str) {
 
 ### Windows (PowerShell / CMD)
 ```powershell
-aarch64-elf-as boot.S -o boot.o
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o kernel.o -lgcc
+aarch64-elf-gcc -g -c boot.S -o boot.o
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ```
@@ -145,13 +145,13 @@ qemu-system-aarch64 -M virt -cpu cortex-a53 -nographic -kernel kernel.bin
 ### macOS / Linux
 ```bash
 # 1) 汇编启动代码
-aarch64-elf-as boot.S -o boot.o
+aarch64-elf-gcc -g -c boot.S -o boot.o
 
 # 2) 编译 C 主程序（独立环境，不依赖系统库）
-aarch64-elf-gcc -c kernel.c -o kernel.o -std=gnu99 -ffreestanding -O2 -Wall -Wextra
+aarch64-elf-gcc -c kernel.c -o kernel.o -g -std=gnu99 -ffreestanding -O0 -Wall -Wextra
 
 # 3) 链接成内核镜像 kernel.elf，再剥为扁平二进制 kernel.bin
-aarch64-elf-gcc -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o kernel.o -lgcc
+aarch64-elf-gcc -g -T linker.ld -o kernel.elf -ffreestanding -nostdlib boot.o kernel.o -lgcc
 aarch64-elf-objcopy -O binary kernel.elf kernel.bin
 
 # 4) 在 QEMU virt 上运行，-nographic 把串口输出重定向到当前终端
