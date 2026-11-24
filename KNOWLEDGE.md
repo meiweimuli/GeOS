@@ -5,7 +5,7 @@
 > 每个词条讲**通用机制原理**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 仅用于回查对照。
 > **不写 GeOS 具体实现**——逐行实现讲解见各 `phaseN.md`，阶段计划见 `openspec/changes/`。
 > **项目引用规范**：统一写 `phaseN/file[:line]`。跨多阶段演进的文件（`boot.S`、`mm.c`、`proc.c`、
-> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase9）**为准；
+> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase10）**为准；
 > 仅当说明某特性首次引入的阶段时才用对应 phase（如 GIC 初始化 `phase2/gic.c`）。
 > 建议按 `basics` → `phase0` → … 顺序读源码，同时用本文档查词条。
 
@@ -1357,6 +1357,60 @@ handler 必须"进得去、回得来"：
 真实程序通常用 `sigsetjmp/longjmp` 或修改 ucontext 指定安全恢复点。
 回查：`phase9/kernel.c:1`（`handle_exception`）。
 
+## 5.12 虚拟内存进阶：引用计数、COW 与按需分页（通用概念）
+
+缺页不必总是错误：它可以让内核"懒"地完成工作——fork 时先共享、写时才复制；
+程序加载时先记映射、访问时才分配。本节讲通用机制与正确性要点。
+
+### 5.12.1 struct page 与引用计数
+物理内存按 4KB 页管理，每页一份元数据 `struct page { int refcount; }`，
+`mem_map[]` 用"相对 RAM 基址的 pfn"索引。
+**引用计数定律**：一个物理页被 N 个映射引用，refcount 就是 N。
+新增映射/共享 `get_page` +1；解除映射/销毁地址空间 `put_page` -1；
+只有归零才真正回到空闲链表（低层 `free_page` 应断言 refcount==0）。
+为什么必须：fork 后父子共享页，若任一方退出就 free，另一方会踩到已归还页；
+双重释放还会破坏空闲链表。调试时用"free/put 时报告异常 refcount"尽早暴露。
+回查：`phase10/mm.h:1`、`phase10/mm.c:1`。
+
+### 5.12.2 写时复制（COW）fork
+fork 的目标是"语义复制、物理共享"：父子先映射同一批只读物理页，
+并给 PTE 打一个 COW 标记（软件位）；任一方写触发缺页，内核才分配新页、
+复制内容、把写者改回可写，并放下旧页的引用。
+要点：
+- 只对**可写页**做 COW；`.text/.rodata` 本就只读，直接共享只读即可；
+- fork 时必须把父进程 PTE 也改成只读+COW（否则父写不会 fault）；
+- 改完 PTE 必须刷 TLB，否则旧的可写映射还在；
+- 回滚时对已 `get_page` 的页 `put_page`，页表页单独释放，避免二次 put。
+COW 让 fork 的成本从"复制全部内容"降到"复制页表 + 改几个 PTE"。
+回查：`phase10/proc.c:1`（`copy_user_pages`/`sys_fork`）。
+
+### 5.12.3 PTE 软件位与地址掩码
+页描述符高位有软件可用位（如 bit55），可存 COW 等标记。
+**陷阱**：取物理地址时必须只取输出地址位 `[47:12]`，
+不能用 `pte & ~0xFFF`——它会把 bit55 等属性带进"物理地址"，导致拷贝/释放到野地址。
+同理，判断可写性看 AP 位（AArch64 AP=01 为 EL0 RW，AP=11 为 RO），
+而不是简单看"是否等于某个完整 PTE 常量"。
+回查：`phase10/mm.h:1`（`PTE_COW`/`PTE_ADDR`）、`phase10/mm.c:1`（`cow_break_page`）。
+
+### 5.12.4 按需分页（demand paging）
+ELF 加载时只为每个 PT_LOAD 的每个 4KB 页记录"虚拟页 → 文件偏移/长度/页内偏移"，
+不分配物理页；首次取指/读写触发缺页时再 `alloc_page` + 按记录拷贝，
+剩余字节保持 0（满足 .bss）。之后指令重放即可继续。
+好处：程序启动更快、内存按实际访问量增长；代价：每次首访一次缺页开销。
+工程要点：记录要随 exec 重建、随进程销毁；镜像必须是常驻内存（initramfs/嵌入数组）。
+回查：`phase10/elf.c:1`、`phase10/mm.c:1`（`handle_page_fault`）。
+
+### 5.12.5 缺页处理流程：先服务，再终止
+用户态缺页（EC 0x20/0x21/0x24/0x25）统一进一个入口：
+1. 读 ESR 判断读/写（数据 abort 的 WnR 位）与 FAR 故障地址；
+2. 若 PTE 存在且是 COW 写缺页 → 私有复制（COW 服务）；
+3. 若 PTE 不存在但存在 pending 记录 → 分配+填充（demand 服务）；
+4. 能服务就**不推进 PC**，返回后重放指令；
+5. 不能服务才交信号/终止（P6/P9 路径）。
+另一个关键点：**内核写用户内存也要尊重 COW**。内核通过物理地址写会绕过 EL0 AP 位，
+因此 `copy_to_user` 在写 COW 页前必须先 break，否则会写穿到共享的另一进程。
+回查：`phase10/kernel.c:1`、`phase10/mm.c:1`（`copy_to_user`/`handle_page_fault`）。
+
 # 第 6 章 QEMU
 
 ## 6.1 常用命令
@@ -1598,7 +1652,7 @@ aarch64-elf-gdb kernel.elf
 
 # 第 9 章 阅读路线与速查索引
 
-按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7` → `phase8` → `phase9`。
+按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7` → `phase8` → `phase9` → `phase10`。
 每阶段先读对应 `phaseN.md`（有差异表与运行命令），代码注释逐行读，遇到不懂的词条回本文档。
 
 | 想搞懂 | 看这里 |
@@ -1620,6 +1674,7 @@ aarch64-elf-gdb kernel.elf
 | 用户侧 C 库（crt0/errno 契约/printf/空闲链表 malloc/string/静态库嵌入） | 5.9 + `phase7/user` 各文件 |
 | 文件系统（fd 与 file 对象/VFS ops/cpio newc/exec-by-path/fstat 与 isatty） | 5.10 + `phase8` 各文件 |
 | 信号（pending/mask/handler/递达点/信号帧与 trampoline/默认动作/fault→信号） | 5.11 + `phase9` 各文件 |
+| 虚拟内存进阶（struct page 引用计数/COW fork/PTE 软件位/demand paging/缺页服务） | 5.12 + `phase10` 各文件 |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
 | 编译链接 | 第 7 章 + `phase5/Makefile`、`phase5/linker.ld` |
