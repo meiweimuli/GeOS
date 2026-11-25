@@ -1,0 +1,3 @@
+Welcome to GeOS Phase 8 initramfs!
+This file is stored inside the cpio archive as /motd.txt,
+and read at runtime via open/read/write/fstat — not compiled into the kernel source.

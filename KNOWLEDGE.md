@@ -5,7 +5,7 @@
 > 每个词条讲**通用机制原理**（为什么这么做、硬件背后做了什么），并标注项目 `file:line` 仅用于回查对照。
 > **不写 GeOS 具体实现**——逐行实现讲解见各 `phaseN.md`，阶段计划见 `openspec/changes/`。
 > **项目引用规范**：统一写 `phaseN/file[:line]`。跨多阶段演进的文件（`boot.S`、`mm.c`、`proc.c`、
-> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase10）**为准；
+> `sched.S`、`vectors.S`、`irq.c`、`elf.c` 等）以**最新实现（phase11）**为准；
 > 仅当说明某特性首次引入的阶段时才用对应 phase（如 GIC 初始化 `phase2/gic.c`）。
 > 建议按 `basics` → `phase0` → … 顺序读源码，同时用本文档查词条。
 
@@ -1411,6 +1411,65 @@ ELF 加载时只为每个 PT_LOAD 的每个 4KB 页记录"虚拟页 → 文件�
 因此 `copy_to_user` 在写 COW 页前必须先 break，否则会写穿到共享的另一进程。
 回查：`phase10/kernel.c:1`、`phase10/mm.c:1`（`copy_to_user`/`handle_page_fault`）。
 
+## 5.13 多核（SMP）机制（通用概念）
+
+单核的"关中断即原子"在多核失效：别的核照样并行访问共享内存。
+SMP 需要：原子指令/自旋锁、次核启动、per-CPU 数据、核间中断、每核调度与负载均衡。
+
+### 5.13.1 ldxr/stxr 与自旋锁
+AArch64 的独占访问由 `ldxr`（独占读，标记监视地址）与 `stxr`（独占写）配对：
+若期间没有其他核改写该地址，`stxr` 返回 0（成功）；否则返回非 0（重试）。
+自旋锁 = "独占读检查 0 → 独占写 1" 的循环；失败就重试/`wfe` 等待。
+正确性依赖内存屏障：
+- 获取（acquire）用 `ldaxr`/`dmb ish`：锁后的读能看到锁前的写；
+- 释放（release）用 `stlr`/`dmb ish` + `sev`：锁前的写先可见，并唤醒等待核。
+`sevl` 在自旋前制造一次 event，避免首个 `wfe` 永久睡眠。
+**关中断的分层**：纯自旋锁只解决核间互斥；若临界区可能被本核中断重入，
+必须先保存 DAIF 再关中断（`irq_save` + `spin_lock`），解锁后恢复。
+嵌套时内层保存的 I 位已是 1，恢复不会提前开中断。
+回查：`phase11/spinlock.h:1`、`phase11/spinlock.c:1`。
+
+### 5.13.2 次核启动：spin-table 与 PSCI
+次核复位后要么在固定 mailbox 地址轮询（spin-table：主核写入口地址 + dsb，
+次核看到非 0 后跳转），要么由固件/模拟器服务唤醒（PSCI：主核通过 `hvc`/`smc`
+调用 CPU_ON，传目标 Aff0、入口物理地址、context）。
+入口代码必须假设 MMU/缓存关闭、SP 未设置：
+先用汇编按核号选每核栈并设 SP（若从 EL2 起步还需先降 EL1），
+装 VBAR_EL1，设置 MAIR/TCR/TTBR/SCTLR 开 MMU，再设 CPACR/GIC CPU 接口/定时器，
+最后开中断进入调度。所有步骤顺序不能乱（栈/向量未就绪就进中断 = 崩）。
+**注意**：入口代码必须位于 `.text`；变量定义之后的内联汇编若没 `.section .text`
+会落进 `.bss`，跳过去执行全 0 会静默失败。
+回查：`phase11/smp.c:1`。
+
+### 5.13.3 per-CPU 数据
+多核下 `current`、就绪队列、定时器、GIC CPU 接口、PPI 使能位都是 **per-CPU**。
+两种实现：数组按 CPU 号索引（`percpu_current[mpidr & 0xFF]`，教学直观），
+或 `TPIDR_EL1` 保存 per-cpu 基址 + 固定偏移（Linux 做法，访问更快）。
+`current` 可以做成宏展开成"本核 current"，避免各函数到处传核号；
+汇编路径则调用一个 `smp_current()` 函数取本核任务。
+数据结构里凡是被多核共享的，必须用锁/原子保护；凡是被某个核独占的（per-cpu），
+不需要锁。
+回查：`phase11/proc.h:1`、`phase11/proc.c:1`。
+
+### 5.13.4 SGI/IPI 核间中断
+GIC 的 SGI（Software Generated Interrupt，0-15）用于核间通信：
+发送方写 `GICD_SGIR`（SGI 号 + 目标 CPU 位图 + TargetListFilter），
+接收方在 IRQ 里用 `IAR & 0xF` 识别 SGI 号。
+典型用途：重调度（让目标核立刻跑 scheduler）、唤醒 wfe 核、TLB shootdown。
+GICv2 的 `GICC_*` 与 PPI `ISENABLER0` 是 banked 的：每个核都要初始化自己的副本。
+EOIR 要在 `schedule()` **之前**写，否则切走后中断未被确认。
+回查：`phase11/gic.c:1`、`phase11/irq.c:1`。
+
+### 5.13.5 每核就绪队列与负载均衡
+每核一份 runqueue（+ 自己的锁），`schedule()` 只从本核队列取任务；
+任务运行时不在队列里，被抢占时放回本核队列。
+负载均衡的最简形式：本核队列空时，去其他核队列"偷"一个；更复杂的有周期性
+迁移/负载指标/亲和性。
+多核调度必须保证同一任务不会被两个核同时运行：出队 + `RUNNABLE→RUNNING`
+的状态转换要在锁内原子完成。
+锁序（如 sched→rq→mm/heap/print）要在项目里统一并写进文档，否则容易死锁。
+回查：`phase11/proc.c:1`（`schedule`/`steal_locked`/`sched_enqueue`）。
+
 # 第 6 章 QEMU
 
 ## 6.1 常用命令
@@ -1652,7 +1711,7 @@ aarch64-elf-gdb kernel.elf
 
 # 第 9 章 阅读路线与速查索引
 
-按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7` → `phase8` → `phase9` → `phase10`。
+按顺序读：`basics` → `phase0` → `phase1` → `phase2` → `phase3` → `phase4` → `phase5` → `phase6` → `phase7` → `phase8` → `phase9` → `phase10` → `phase11`。
 每阶段先读对应 `phaseN.md`（有差异表与运行命令），代码注释逐行读，遇到不懂的词条回本文档。
 
 | 想搞懂 | 看这里 |
@@ -1675,6 +1734,7 @@ aarch64-elf-gdb kernel.elf
 | 文件系统（fd 与 file 对象/VFS ops/cpio newc/exec-by-path/fstat 与 isatty） | 5.10 + `phase8` 各文件 |
 | 信号（pending/mask/handler/递达点/信号帧与 trampoline/默认动作/fault→信号） | 5.11 + `phase9` 各文件 |
 | 虚拟内存进阶（struct page 引用计数/COW fork/PTE 软件位/demand paging/缺页服务） | 5.12 + `phase10` 各文件 |
+| 多核（ldxr/stxr 与自旋锁/次核启动/per-CPU/SGI-IPI/每核 rq 与偷任务/屏障） | 5.13 + `phase11` 各文件 |
 | 关中断同步 | 5.6 |
 | QEMU 平台 | 第 6 章 |
 | 编译链接 | 第 7 章 + `phase5/Makefile`、`phase5/linker.ld` |
